@@ -1,4 +1,4 @@
-"""Warm-start the sparse effects encoder only after replay on both compiled engines."""
+"""Warm-start a changed arena only after replay on both compiled engines."""
 from __future__ import annotations
 
 import argparse
@@ -26,14 +26,14 @@ def expand(policy, fingerprint):
     return Policy(net, fingerprint, digest_of(state), "cpu", "full")
 
 
-def previous_row(row, previous, counts):
+def previous_row(row, previous, counts, *, same=False):
     # Compare the *whole* old projection including legal actions and the mod digest.
     # The source fingerprint and the new sparse effects are the only differences.
     obs = dict(row["observation"])
     obs["loadout"] = dict(obs["loadout"], ruleset_fingerprint=previous)
     for side in ("self", "opponent"):
         player = obs[side] = dict(obs[side])
-        effects = player.pop("effects", {})
+        effects = player.get("effects", {}) if same else player.pop("effects", {})
         if effects:
             counts[side + ".active"] += 1
         for name, value in effects.items():
@@ -43,7 +43,7 @@ def previous_row(row, previous, counts):
     return dict(row, observation=obs)
 
 
-def compare(before, after, old, new, seeds):
+def compare(before, after, old, new, seeds, *, same=False):
     counts = Counter()
     commands = [dict(seed=i, full_view=1 << (i % 2)) for i in seeds]
     while any(c is not None for c in commands):
@@ -64,7 +64,7 @@ def compare(before, after, old, new, seeds):
                 commands[i] = None
                 counts["games"] += 1
                 continue
-            if rules(right) != new.fingerprint or left != previous_row(right, old.fingerprint, counts):
+            if rules(right) != new.fingerprint or left != previous_row(right, old.fingerprint, counts, same=same):
                 raise ValueError(f"non-additive change at seed {seeds[i]}")
             ids.append(i)
         if ids:
@@ -84,6 +84,8 @@ def main():
         p.add_argument("--" + name, required=True, type=Path)
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--games", type=int, default=256)
+    p.add_argument("--same-projection", action="store_true",
+                   help="verify a pure refactor including all existing effects, keeping the weights unchanged")
     args = p.parse_args()
     if args.out.exists() or args.games < 1 or args.seed < 0:
         p.error("use a new destination, a nonnegative seed and a positive number of games")
@@ -94,22 +96,35 @@ def main():
           engine(args.engine, *cfg, require_full=True) as (after, fp)):
         if old.fingerprint != prior or prior == fp:
             p.error("expected the actual predecessor and updated projection engines")
-        new = StagedPolicy(expand(old.opening, fp), expand(old.battle, fp))
+        if args.same_projection:
+            if old.opponent_view != "full" or args.games < 64:
+                p.error("matching a refactor requires a full-view model and at least 64 games")
+
+            def unchanged(policy):
+                return Policy(policy.net, fp, policy.digest, "cpu", policy.opponent_view)
+
+            new = StagedPolicy(unchanged(old.opening), unchanged(old.battle))
+        else:
+            new = StagedPolicy(expand(old.opening, fp), expand(old.battle, fp))
         # The wire batch size must remain constant for the engine lifetime.
         size = max(i for i in range(1, 65) if args.games % i == 0)
         for seed in range(args.seed, args.seed + args.games, size):
-            counts.update(compare(before, after, old, new, range(seed, seed + size)))
+            counts.update(compare(before, after, old, new, range(seed, seed + size),
+                                  same=args.same_projection))
     if counts["games"] != args.games or not counts["opponent.active"]:
         raise ValueError("insufficient live effects for an upgrade")
     report = dict(previous=prior, fingerprint=fp, seed=args.seed, coverage=dict(counts),
                   previous_model=old.digest, model=new.digest)
+    if args.same_projection:
+        report["same_projection"] = True
     args.out.mkdir(parents=True)
     for part in ("opening", "battle"):
         policy = getattr(new, part)
         save_epoch(args.out / (part + ".pt"), dict(
             format=FORMAT, weights=policy.net.state_dict(), epoch=1, opponent_view="full",
             fingerprint=fp, digest=policy.digest, parent=getattr(old, part).digest,
-            objective="zero-extend-effects", previous_fingerprint=prior))
+            objective="same-projection" if args.same_projection else "zero-extend-effects",
+            previous_fingerprint=prior))
     (args.out / "proof.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
 
