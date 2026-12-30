@@ -32,12 +32,14 @@ class SingleSeat(torch.nn.Module):
 
 
 def trace(policy, example):
-    args = inputs(example, policy.ranker.labels if policy.ranker is not None else None)
+    ranker = policy.ranker
+    args = inputs(example, ranker.labels if ranker else None, ranker.responses if ranker else None)
+    per_action = {"actions", "logits", "moves", "kinds", "groups", "response_roles", "response_features"}
     buffer = io.BytesIO()
     torch.onnx.export(SingleSeat(policy).eval(), tuple(torch.from_numpy(x) for x in args.values()),
                       buffer, input_names=list(args), output_names=["logits", "value"],
                       opset_version=18, dynamo=False, dynamic_axes={
-                          name: {0: "options" if name in ("actions", "logits", "moves", "kinds", "groups") else "tokens"}
+                          name: {0: "options" if name in per_action else "tokens"}
                           for name in [*args, "logits"] if name != "context"})
     return onnx.load_model_from_string(buffer.getvalue())
 
@@ -68,6 +70,8 @@ def export(policy, rows, output, opening=None):
                 opponent_view=policy.opponent_view, digest=policy.digest)
     if policy.ranker is not None:
         meta["tactical_labels"] = json.dumps(list(policy.ranker.labels), separators=(",", ":"))
+        if policy.ranker.responses is not None:
+            meta["response_labels"] = json.dumps(policy.tactics["response"]["labels"], separators=(",", ":"))
     predictor = policy
     if opening:
         predictor = StagedPolicy(opening, policy)

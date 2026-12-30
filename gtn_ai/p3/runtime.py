@@ -8,7 +8,7 @@ import numpy as np
 from .features import FORMAT, greedy_index, menu_features, opponent_view, rules
 
 
-def inputs(row, labels=None):
+def inputs(row, labels=None, responses=None):
     ids, weights, indices = [], [], []
     groups = [] if labels is not None else None
     for index, bag in enumerate(menu_features(row, groups)):
@@ -22,6 +22,9 @@ def inputs(row, labels=None):
     if labels is not None:
         from . import tactics
         feed.update(tactics.inputs(row, labels, groups))
+    if responses is not None:
+        roles, features = responses.pack([row], len(row["legal_actions"]))
+        feed.update(response_roles=roles[0], response_features=features[0])
     return feed
 
 
@@ -49,12 +52,19 @@ class OnnxPolicy:
             if not self.split or self.opponent_view != "full" or len(keys) != len(self.labels):
                 raise ValueError("invalid tactical model metadata")
 
+        self.responses = None
+        if "response_labels" in meta:
+            from .guard import Responses
+            if self.labels is None:
+                raise ValueError("response labels require a tactical model")
+            self.responses = Responses(json.loads(meta["response_labels"]))
+
     def scores(self, row):
         if opponent_view(row["observation"]) != self.opponent_view:
             raise ValueError("observation does not match the policy's opponent view")
         if rules(row) != self.ruleset_fingerprint:
             raise ValueError("policy was trained on a different ruleset")
-        feed = inputs(row, self.labels)
+        feed = inputs(row, self.labels, self.responses)
         if self.split:
             feed["pregame"] = np.asarray(row["observation"]["round"] == 0)
         logits, value = self.session.run(["logits", "value"], feed)

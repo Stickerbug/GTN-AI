@@ -14,7 +14,7 @@ import torch
 from torch.nn import functional as F
 
 from .arena import decode_batch
-from .decks import profile
+from .decks import matchup_matrix, pick_features, profile
 from .features import FORMAT, VOCAB, greedy_index, opponent_view, rules
 from .model import _ranges, batch, device_for, digest_of, encode, load_policy
 from .positions import snapshot
@@ -94,7 +94,7 @@ def reroll_features(player):
 
 def pack_trials(args, policy):
     # Keep only labels once the encoder has consumed each complete position.
-    rows, current = [], 0
+    rows, current, split, picks = [], 0, None, []
     profiles = {}
     # Keep only nonzeros until the number of different pools/cards is known.
     columns, slots, keys, values = {}, [], [], []
@@ -114,12 +114,15 @@ def pack_trials(args, policy):
                     if card["def_id"] not in profiles:
                         profiles[card["def_id"]] = profile(card)
             if args.draft_targets == "budget" and row["stage"] == "draft":
+                context = list(pick_features(row["observation"])) if args.field_trials else None
                 for i, action in enumerate(row["legal_actions"]):
                     if action["kind"] == "draft_reroll":
                         for key, weight in reroll_features(row["observation"]["self"]):
                             slots.append(start + i)
                             keys.append(columns.setdefault(key, len(columns)))
                             values.append(1.5 * weight)
+                    elif context:
+                        picks.append((start + i, *context[action["payload"]["candidate_slot"]]))
                 start += len(row["legal_actions"])
             elif args.draft_targets == "cards":
                 rows[-1]["reroll"] = next((i for i, a in enumerate(row["legal_actions"])
@@ -127,15 +130,23 @@ def pack_trials(args, policy):
             yield row
 
     def menus():
-        nonlocal current
+        nonlocal current, split
         yield from consume(args.trials)
-        current = len(rows)
-        if not current:
+        if not rows:
             raise NoImprovement("no matched decisions")
+        if args.field_trials:
+            split = len(rows)
+            yield from consume(args.field_trials)
+            if split == len(rows):
+                raise NoImprovement("no field trials")
+        current = len(rows)
         if args.evidence:
             yield from consume(args.evidence)
 
     data = encode(menus())
+    if picks:
+        data["matchups"] = matchup_matrix(picks, start)
+        data["field_start"] = split
     if profiles:
         data["draft_profiles"] = profiles
     if slots:
@@ -145,7 +156,7 @@ def pack_trials(args, policy):
     return rows, data, current
 
 
-def fit(rows, data, ridge, extra, gain=None):
+def action_differences(rows, data, extra, gain):
     # Reuse the exact encoded action features. Each menu starts with a
     # state bag, followed by the action bags in the server's original order.
     menus = data["menus"].long()
@@ -181,17 +192,54 @@ def fit(rows, data, ridge, extra, gain=None):
     x.clamp_(-1, 1)
     if extra:
         x = torch.cat((x, torch.cat(extra)[keep]), dim=1)
+    if "matchups" in data:
+        x = torch.cat((x, data.pop("matchups")), dim=1)
     if "budget" in data:
         x = torch.cat((x, data["budget"]), dim=1)
     features = x[pairs[:, 1]] - x[pairs[:, 0]]
     outcome = gain if gain is not None else torch.tensor([row["treatment"] - row["control"] for row in rows])
-    # A linear response model for *changes* in game score. It runs only in training.
+    return x, offsets, features, outcome
+
+
+def estimate(features, outcome, ridge):
     gram = features.T @ features
     gram.diagonal().add_(ridge)
     inverse = torch.linalg.inv(gram)
     coef = inverse @ (features.T @ outcome)
     noise = (outcome - features @ coef).square().mean()
-    return x, offsets, features, coef, inverse * noise
+    return coef, inverse * noise
+
+
+def field_targets(reference, x, offsets, differences, outcomes, split, args):
+    """Estimate changes separately before mixing. A large disagreement is
+    evidence for retaining the current decision, not for memorizing a rival.
+    """
+    current = len(reference)
+    ids = torch.arange(len(differences))
+    field = (ids >= split) & (ids < current)
+
+    def effect(mask):
+        ridge = args.ridge * int(mask.sum()) / len(mask)
+        return estimate(differences[mask], outcomes[mask], ridge)
+
+    history, old_cov = effect(~field)
+    public, field_cov = effect(field)
+    weight = args.field_weight
+    cov = old_cov * (1 - weight) ** 2 + field_cov * weight ** 2
+    old = torch.tensor(reference) + offsets[:current]
+    indices = torch.repeat_interleave(torch.arange(current), offsets[:current + 1].diff())
+    delta = x[:offsets[current]] - x[old[indices]]
+    a, b = (delta @ torch.stack([history, public], 1)).T
+    error = ((delta @ cov) * delta).sum(-1).clamp_min(0).sqrt()
+    merit = torch.lerp(a, b, weight) - args.disagreement * (a - b).abs() - args.caution * error
+    # Ties prefer the incumbent, then the first legal option in menu order.
+    peak = torch.zeros(current)
+    peak.scatter_reduce_(0, indices, merit, reduce="amax")
+    best = torch.full((current,), len(merit))
+    candidates = (merit >= peak[indices]).nonzero().flatten()
+    best.scatter_reduce_(0, indices[candidates], candidates, reduce="amin")
+    chosen = torch.where(peak > 0, best, old)
+    return chosen - offsets[:current], int((chosen != old).sum())
 
 
 @torch.no_grad()
@@ -208,7 +256,14 @@ def targets(rows, data, net, args, current, gain=None):
             reference.extend(map(greedy_index, scores.tolist()))
         if args.context:
             extra.append(x[valid].tanh())
-    x, offsets, differences, coef, cov = fit(rows, data, args.ridge, extra, gain)
+    x, offsets, differences, outcomes = action_differences(rows, data, extra, gain)
+    if args.field_trials:
+        labels, changed = field_targets(reference[:current], x, offsets, differences, outcomes,
+                                        data["field_start"], args)
+        if not changed:
+            raise NoImprovement("no draft changes supported across opponents")
+        return labels, changed
+    coef, cov = estimate(differences, outcomes, args.ridge)
     if rows[0]["stage"] == "battle":
         # Focused trials compare near ties. Extrapolating to the whole menu
         # can label untested actions (e.g. healing the opponent) as optimal.
@@ -285,6 +340,10 @@ def main(argv=None):
     p.add_argument("trials", nargs="+", type=Path)
     p.add_argument("--evidence", nargs="+", type=Path, default=[],
                    help="older pairs for this stage, used only to estimate action effects")
+    p.add_argument("--field-trials", type=Path, nargs="+",
+                   help="second draft trial group for independent effect estimates, used with --draft-targets budget")
+    p.add_argument("--field-weight", type=float, help="weight of the second group (default 0.5)")
+    p.add_argument("--disagreement", type=float, help="penalty per point of disagreement (default 0.25)")
     p.add_argument("--init", required=True, type=Path)
     p.add_argument("--cache", required=True, type=Path, help="rehearsal positions from the same ruleset")
     p.add_argument("--output", required=True, type=Path)
@@ -309,6 +368,15 @@ def main(argv=None):
         p.error("use a new output path and positive training parameters")
     if args.position_weight is not None and (not args.positions or not 0 < args.position_weight <= 1):
         p.error("--position-weight requires --positions and a weight in (0, 1]")
+    if args.field_trials:
+        if args.draft_targets != "budget":
+            p.error("--field-trials requires --draft-targets budget")
+        args.field_weight = .5 if args.field_weight is None else args.field_weight
+        args.disagreement = .25 if args.disagreement is None else args.disagreement
+        if not 0 < args.field_weight < 1 or not 0 <= args.disagreement < math.inf:
+            p.error("use a weight in (0,1) and a finite nonnegative disagreement penalty")
+    elif args.field_weight is not None or args.disagreement is not None:
+        p.error("field weights and disagreement require --field-trials")
     if args.preference_weight is not None:
         if not 0 < args.preference_weight < math.inf:
             p.error("--preference-weight must be finite and positive")
@@ -359,6 +427,9 @@ def main(argv=None):
     else:
         labels, changed = targets(rows, data, policy.net, args, current, gain)
         summary.update(revised=changed, context=args.context, ridge=args.ridge, caution=args.caution)
+    if args.field_trials:
+        summary.update(field_trials=current - data["field_start"], field_weight=args.field_weight,
+                       disagreement=args.disagreement)
     summary["roots"] = len({r["seed"] for r in rows[:current]})
     summary["device"] = str(args.device)
     if summary["stage"] == "draft" and args.preference_weight is None:

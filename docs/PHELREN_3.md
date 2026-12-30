@@ -156,6 +156,21 @@ python -m gtn_ai.p3.improve runs/picks.jsonl.gz --positions runs/picks.positions
 
 初筛和复测都通过再换起点，下一轮从新起点重新生成对照。轮换固定对手、最新策略和较强的历史版本。用未参与选择的种子复测，并检查与旧版本之间是否相互克制。连续失败要换实验方向。不要反复用同一组胜负挑参数再把它当成最终成绩。
 
+### 让组牌兼顾不同对手
+
+用不同种子分开采集两组模拟对局。第一组可以用历史策略和自我对战，第二组用独立的公开视野陪练，模拟不同的选牌和反制习惯。不要用最后的验证对局来训练。
+
+```bash
+python -m gtn_ai.p3.improve runs/picks.jsonl.gz --field-trials runs/field.jsonl.gz \
+  --positions runs/{picks,field}.positions.gz --init runs/draft.pt --cache runs/open \
+  --draft-targets budget --field-weight .58 --disagreement .34 --position-weight .5904 \
+  --ridge 96 --caution .58 --output runs/balanced.pt
+```
+
+训练器分别估计两组里的换招收益。上例给第二组 58% 的权重，再扣除两组收益差绝对值的 34% 及估计误差惩罚。默认权重为 50%，分歧惩罚为 25%。额外的 `--evidence` 仅参与第一组估计。不同牌可以从同名牌数量、对手已经选的牌和费用分布中学到不同取舍。这些额外特征只用于产生训练目标。导出后不需要识别玩家或加载陪练。
+
+建议分别报告换座直对、不同陪练上的配对得分变化和固定牌组复测。固定双方牌组可以单测换牌和战斗，只固定对手牌组可以同时检验自己的组牌。若同一场历史对局重复发牌，按原局合并后再估计误差，并同时检查按玩家等权的结果。模拟得分不能解释为对真人的胜率。
+
 ### 分阶段模型
 
 已将组牌与战斗分开时，采样、筛选和复测都要使用实际搭配。第 0 回合包含开局事件、组牌、事件子选择和换牌。之后由战斗模型接管。下例固定战斗策略，只练组牌。训练战斗时交换两个文件的位置，改用 `--fixed-opening` 和 `--stages battle`。
@@ -218,6 +233,23 @@ python -m gtn_ai.p3.export runs/ranked.pt --opening runs/draft.pt \
 给 `gtn_ai.p3.rank` 加上 `--wide-margin 5.5 --gap-penalty .006` 即可启用第二轮比较。先保留前两个不同动作之间的裁定，再用排除这两组后的候选挑战胜者。保留第一轮选出的替代动作时会有 1 分的排序优势。第二轮只看分差在指定范围内的选择，分差每增加 1，所需的收益额外增加 0.006。比较器与基础网络共用当前局面。运行时无需再请求一次推理。
 
 这个模型使用完整视野。训练时带上原始战斗网络作为 `--init`，之后用 `runs/draft.pt|runs/ranked.pt` 进行换座复测。再次拟合时仍从原始网络开始，把新的对照加入训练集。已带比较器的权重不能直接拿去微调基础网络。导出的单个 ONNX 包含两个阶段及比较参数，推理端需要使用支持这些输入的新版代码，仍无需安装 PyTorch。
+
+### 反制还是留牌
+
+```bash
+P='runs/draft.pt|runs/ranked.pt'
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast response --sites 5 \
+  --policy-a "$P" --policy-b "$P" --record-positions --trials 2048 --seed 1300001 \
+  --output runs/guards.jsonl.gz
+python -m gtn_ai.p3.guard runs/guards.jsonl.gz --positions runs/guards.positions.gz \
+  --init runs/ranked.pt --output runs/responses.pt
+python -m gtn_ai.p3.export runs/responses.pt --opening runs/balanced.pt \
+  --verify runs/smoke.jsonl.gz --output runs/responses.onnx
+```
+
+只比较战斗策略当前最看好的合法反制与放弃。估计对手还能打出的伤害时，同时扣除每张牌的 E 与 M，避免把付不起的几张牌合计为一次威胁。还会考虑使用反制后是否有资源应对下一击。威胁只是估算，选择仍从规则引擎给出的动作中产生。
+
+每个对照文件可配一份后续局面记录，顺序一一对应。省略 `--positions` 时只用实际得分差。默认每种反制至少需要 64 次可辨认的对照，估计差值绝对值达到 0.009 才改选。来牌或候选反制受致盲隐藏、样本不足、没有放弃选项时沿用原策略。比较器在同一次推理中执行。旧权重和旧 ONNX 可继续使用。
 
 ### 验证两步配合
 

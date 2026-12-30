@@ -38,15 +38,28 @@ class Ranker(nn.Module):
         self.register_buffer("identity", nn.functional.pad(ids, (0, 1)))
         self.register_buffer("cross", cross.view(tactics.CONTEXT, tactics.MOVE))
 
-    def finalists(self, logits, groups):
-        def pick(scores):
-            top = scores.amax(-1, keepdim=True) - SCORE_TOLERANCE
-            return (scores >= top).float().argmax(-1, keepdim=True)
+        self.responses = None
+        response = data.get("response")
+        if response is not None:
+            from .guard import Responses
+            self.responses = Responses(response["labels"])
+            self.reserve = response["threshold"]
+            table = torch.tensor(response["weights"], dtype=torch.float32)
+            if (not 0 <= self.reserve < 1 or not torch.isfinite(table).all()
+                    or table.shape != (len(self.responses.guards), self.responses.width)):
+                raise ValueError("invalid response comparison")
+            self.register_buffer("response_table", nn.functional.pad(table, (0, 0, 1, 0)))
 
-        first = pick(logits)
+    @staticmethod
+    def _pick(scores):
+        top = scores.amax(-1, keepdim=True) - SCORE_TOLERANCE
+        return (scores >= top).float().argmax(-1, keepdim=True)
+
+    def finalists(self, logits, groups):
+        first = self._pick(logits)
         other = groups != groups.gather(-1, first)
         alternative = logits.masked_fill(~other, -1e9)
-        second = pick(alternative)
+        second = self._pick(alternative)
         limit = logits.gather(-1, first) - self.margin - SCORE_TOLERANCE
         close = other.gather(-1, second) & (alternative.amax(-1, keepdim=True) >= limit)
         return first, second, close
@@ -82,11 +95,37 @@ class Ranker(nn.Module):
         chosen = (slots == merit.argmax(-1, keepdim=True)) & (merit > self.threshold)
         return torch.where(chosen, peak + 1, revised)
 
-    def forward(self, logits, context, moves, kinds, groups):
+    def _respond(self, scores, roles, features):
+        # Only compare the best legal response with passing. Unknown guards,
+        # forced actions and small differences leave the current choice intact.
+        decline = roles == 0
+        play = self._pick(scores.masked_fill(decline, -1e9))
+        role = roles.gather(1, play)
+        attrs = features.gather(1, play[..., None].expand(-1, -1, features.shape[-1]))
+        value = (attrs.clamp(-3, 3) * self.response_table[role.clamp_min(0)]).sum(-1)
+        slot = torch.where(value > 0, play, decline.float().argmax(-1, keepdim=True))
+        change = decline.any(-1, keepdim=True) & (role > 0) & (value.abs() >= self.reserve)
+        change = change & (value != 0) & (slot != self._pick(scores))
+        selected = torch.arange(scores.shape[1], device=scores.device) == slot
+        return torch.where(change & selected, scores.amax(-1, keepdim=True) + 1, scores)
+
+    def forward(self, logits, context, moves, kinds, groups, *extra):
         args = logits[None], context[None], moves[None], kinds[None], groups[None]
-        return self._compare(*args, *self.finalists(args[0], args[-1]))[0]
+        scores = self._compare(*args, *self.finalists(args[0], args[-1]))
+        if self.responses is not None:
+            scores = self._respond(scores, extra[0][None], extra[1][None])
+        return scores[0]
 
     def revise(self, rows, logits, groups):
+        scores = self._revise(rows, logits, groups)
+        if self.responses is not None:
+            subset = [i for i, r in enumerate(rows) if r["legal_actions"][0]["kind"] == "respond"]
+            if subset:
+                roles, values = self.responses.pack([rows[i] for i in subset], scores.shape[1])
+                scores[subset] = self._respond(scores[subset], torch.from_numpy(roles), torch.from_numpy(values))
+        return scores
+
+    def _revise(self, rows, logits, groups):
         # Pack only the contenders that can affect a decision. Export and
         # training use the same comparison on the resulting tensors.
         width = logits.shape[1]

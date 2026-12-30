@@ -19,6 +19,41 @@ def profile(card):
             damage / 16, kind == "thorn" and magic > 0, kind == "root" and magic > 0, magic > 0)
 
 
+def pick_features(obs):
+    """Use only picks already visible at this turn. A second copy can
+    help for one card and hurt for another. Do not assign a global price.
+    """
+    own = obs["self"]
+    mine = Counter(c["def_id"] for c in own["draft_picks"])
+    seen = obs["opponent"]["draft_picks"]
+    enemy = Counter(c["def_id"] for c in seen)
+    energy = magic = damage = healing = equipment = 0.
+    for card in seen:
+        e, m = card.get("cost_e") or 0, card.get("cost_m") or 0
+        energy += e - 2
+        magic += (m > 0) - .20
+        damage += card.get("base_damage", 0) * max(1, card.get("base_hits", 1)) - 3
+        healing += card.get("base_heal", 0) - .75
+        equipment += (e + m if card["card_type"] == "root" else 0) - .48
+    # Centered feature scales, not quotas or prescribed picks.
+    pressure = [energy / 5, magic / 2, damage / 32, healing / 16, equipment / 6]
+    for card in own["draft_options"]:
+        key = card["def_id"]
+        yield key, [min(2, mine[key]), enemy[key], *pressure]
+
+
+def matchup_matrix(picks, count):
+    slots, names, values = zip(*picks)
+    ids = {key: i for i, key in enumerate(dict.fromkeys(names))}
+    x = torch.tensor(values, dtype=torch.float32)
+    x[:, 1:] *= .45
+    x = x.clamp_(-2, 2) * 1.25
+    matrix = torch.zeros(count, len(ids) * x.shape[1])
+    columns = torch.tensor([ids[k] for k in names])[:, None] + len(ids) * torch.arange(x.shape[1])
+    matrix[torch.tensor(slots)[:, None], columns] = x
+    return matrix
+
+
 def features(deal, profiles, source):
     seat, first, opening, opposing, mine, theirs = deal
     x = Counter({"bias": 1., "seat": .5 - seat, "first": first - .5, ("source", source): 1.})
