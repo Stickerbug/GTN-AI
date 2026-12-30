@@ -30,7 +30,7 @@ def paired_candidate(args, best, prior, stage, start, path):
     # All opponents only see public information during training.
     policy = lineup(args, best)
     rivals = [args.anchor, lineup(args, prior)] if prior else [args.anchor]
-    margin = args.close_margin if stage == "battle" else None
+    margin = args.close_margin
     explore = args.random_trials if margin is not None else 0
     count = args.trials - explore
     fixed = count // (2 * len(rivals))
@@ -49,7 +49,7 @@ def paired_candidate(args, best, prior, stage, start, path):
         start = report["next_seed"]
         files.append(str(output))
     try:
-        options = ["--caution", "0.35"] if margin is not None else []
+        options = ["--caution", "0.35"] if stage == "battle" and margin is not None else []
         improve.main([*files, "--init", str(best), "--cache", str(args.cache), "--context", *options,
                       "--output", str(path / "candidate.pt"), "--seed", str(start)])
     except improve.NoImprovement as exc:
@@ -85,9 +85,9 @@ def main():
     p.add_argument("--stages", nargs="+", choices=STAGES, help="one paired intervention round per stage")
     p.add_argument("--cache", type=Path, help="full-view rehearsal cache for --stages")
     p.add_argument("--trials", type=int, default=4096, help="trial pairs per stage")
-    p.add_argument("--close-margin", type=float, help="compare close battle decisions within this logit gap")
+    p.add_argument("--close-margin", type=float, help="compare close alternatives within this logit gap")
     p.add_argument("--followup-margin", type=float, help="branch once more on the next choice in the same turn")
-    p.add_argument("--random-trials", type=int, default=0, help="reserve part of --trials for unrestricted battle exploration")
+    p.add_argument("--random-trials", type=int, default=0, help="reserve part of --trials for unrestricted exploration")
     p.add_argument("--retest-pairs", type=int, help="fresh pairs to confirm a promotion (500 for --stages)")
     p.add_argument("--pairs", type=int, default=100, help="per evaluation; below 100 disables promotion")
     p.add_argument("--anchor", default="baseline", help="fixed opponent, e.g. v24:/path/to/model.onnx")
@@ -96,8 +96,10 @@ def main():
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
     for gap in (a.close_margin, a.followup_margin):
-        if gap is not None and ("battle" not in (a.stages or ()) or not 0 < gap < math.inf):
-            p.error("decision margins require a battle stage and a positive finite number")
+        if gap is not None and (not a.stages or not 0 < gap < math.inf):
+            p.error("decision margins require --stages and a positive finite number")
+    if a.followup_margin is not None and "battle" not in a.stages:
+        p.error("--followup-margin requires a battle stage")
     if a.random_trials and (a.close_margin is None or not 0 < a.random_trials <= a.trials - 4):
         p.error("--random-trials requires --close-margin and at least four focused trials")
     best = a.init.resolve(strict=True)

@@ -66,7 +66,12 @@ class Trial(Episode):
         if self.skip is None:
             # Set the search depth before seeing any later menu or outcome.
             if self.phase == "draft":
-                self.skip = self.probe.randrange(max(1, row["observation"]["self"]["draft_target"]))
+                # A reroll consumes a decision but does not advance the pick.
+                # Sample the full reachable range up front, even if unused
+                # rerolls leave some trials without an intervention.
+                me = row["observation"]["self"]
+                picks = me["draft_target"] - len(me["draft_picks"])
+                self.skip = self.probe.randrange(max(1, picks + me["rerolls"]))
             elif self.phase == "battle":
                 mean = 5 if self.margin is not None else 9
                 self.skip = int(self.probe.expovariate(1 / mean))
@@ -154,8 +159,10 @@ def collect(args):
     counts = Counter()
     margin = getattr(args, "close_margin", None)
     followup = getattr(args, "followup_margin", None)
-    if any(x is not None and (not 0 < x < math.inf or args.stage != "battle") for x in (margin, followup)):
-        raise ValueError("decision margins must be positive, finite and used in battle")
+    if any(x is not None and not 0 < x < math.inf for x in (margin, followup)):
+        raise ValueError("decision margins must be positive and finite")
+    if followup is not None and args.stage != "battle":
+        raise ValueError("a same-turn follow-up requires a battle decision")
 
     def emit(row):
         counts["compared"] += 1
@@ -193,7 +200,7 @@ def main():
     cli.add_argument("--seed", type=int, required=True)
     cli.add_argument("--trials", type=int, required=True)
     cli.add_argument("--stage", choices=STAGES, required=True)
-    cli.add_argument("--close-margin", type=float, help="battle only: compare distinct top moves within this logit gap")
+    cli.add_argument("--close-margin", type=float, help="compare distinct top moves within this logit gap")
     cli.add_argument("--followup-margin", type=float, help="try an alternative next action on both battle lines")
     cli.add_argument("--output", required=True, type=Path)
     args = cli.parse_args()
