@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from .arena import run
+from .panel import compare
 from .trials import DRAFT_TARGETS, STAGES, collect
 
 
@@ -73,13 +74,13 @@ def paired_candidate(args, best, prior, stage, start, path):
         return str(exc)
 
 
-def qualifies(head, reference, control):
+def qualifies(head, reference, control, *, panel=False):
     # Approximate one-sided screen, clustered by common game seed. Also compare
     # both policies against an independent sparring partner on identical seeds.
     if any(r["errors"] or r["pairs"] < 100 for r in (head, reference, control)):
         return False
     return (head["score"] >= .52 and head["score"] - 1.96 * head["paired_standard_error"] > .5
-            and reference["score"] >= control["score"] - .02)
+            and (panel or reference["score"] >= control["score"] - .02))
 
 
 def main():
@@ -119,6 +120,8 @@ def main():
     p.add_argument("--pairs", type=int, default=100, help="per evaluation; below 100 disables promotion")
     p.add_argument("--anchor", default="baseline", help="fixed opponent, e.g. v24:/path/to/model.onnx")
     p.add_argument("--history", type=Path, action="append", default=[], help="earlier champions for retests")
+    p.add_argument("--field-opponent", action="append", default=[], metavar="POLICY",
+                   help="additional fixed public-view opponent, evaluated only in the retest")
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
@@ -171,14 +174,21 @@ def main():
             p.error("rehearsal cache does not match the policy")
         a.rounds = len(a.stages)
     history = list(dict.fromkeys(path.resolve(strict=True) for path in a.history))
+    a.field_opponent = list(dict.fromkeys(a.field_opponent))
+    if a.anchor in a.field_opponent:
+        p.error("do not duplicate the anchor in --field-opponent")
+    digests = set()
     for old in history:
         meta = torch.load(old, map_location="meta", weights_only=True)
         if (meta["fingerprint"] != initial["fingerprint"] or meta["digest"] == initial["digest"]
                 or meta.get("opponent_view", "public") != initial.get("opponent_view", "public")):
             p.error("history must contain different policies with the same rules and view")
+        if meta["digest"] in digests:
+            p.error("repeated history weights")
+        digests.add(meta["digest"])
     if a.retest_pairs is None:
-        a.retest_pairs = 500 if a.stages or history else 0
-    if (a.stages or history or a.retest_pairs) and a.retest_pairs < 100:
+        a.retest_pairs = 500 if a.stages or history or a.field_opponent else 0
+    if (a.stages or history or a.field_opponent or a.retest_pairs) and a.retest_pairs < 100:
         p.error("a confirmation requires at least 100 fresh pairs")
     if a.candidate:
         if a.rounds != 1:
@@ -200,7 +210,11 @@ def main():
         path = a.dir / f"{n:03d}"
         path.mkdir()
         start = a.seed + n * stride
-        prior = random.Random(start).choice(history) if history else None
+        # One historical teacher may steer the trials. Sample a wider held-out
+        # field for the retest, without growing evaluation cost every round.
+        rivals = random.Random(start).sample(history, min(3, len(history)))
+        prior = rivals[0] if rivals else None
+        panel = bool(a.retest_pairs and (rivals or a.field_opponent))
         result = dict(round=n, parent=str(best), next_seed=start + stride)
         if prior:
             result["prior"] = str(prior)
@@ -212,7 +226,7 @@ def main():
                 seed=seed, workers=a.workers, batch=a.batch, games=games, pairs=pairs,
                 view=("both" if equal else "a") if full else "none",
                 policy_a=lineup(a, one), policy_b=lineup(a, two) if equal else str(two),
-                sample_a=bool(games), sample_b=mirror,
+                sample_a=bool(games), sample_b=mirror, by_seed=not games and panel,
                 output=(path / f"{label}.jsonl.gz") if games else None)
             report = run(args)
             (path / f"{label}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -240,19 +254,32 @@ def main():
             control = play(prefix + "control", best, a.anchor, held + pairs, pairs=pairs)
             result.update({prefix + k: r["score"] for k, r in
                            (("score", head), ("anchor", anchor), ("control", control))})
-            return qualifies(head, anchor, control)
+            return qualifies(head, anchor, control, panel=panel), control, anchor
 
         held = start + train_seeds
-        passed = "skipped" not in result and screen("", held, a.pairs)
-        if passed and a.retest_pairs:
+        passed = False
+        if "skipped" not in result:
+            passed, _, _ = screen("", held, a.pairs)
+        # For an explicitly supplied candidate also investigate style matchups
+        # when it loses to the incumbent. Never promote on that evidence alone.
+        inspect = panel and a.candidate and "skipped" not in result
+        if a.retest_pairs and (passed or inspect):
             held += 2 * a.pairs
-            passed = screen("retest-", held, a.retest_pairs)
-            if passed and prior:
-                opts = dict(pairs=a.retest_pairs, equal=True)
-                check = play("history", candidate, prior, held + a.retest_pairs, **opts)
-                old = play("history-control", best, prior, held + a.retest_pairs, **opts)
-                passed = check["score"] >= old["score"] - .02
-                result.update(history=check["score"], history_control=old["score"])
+            confirmed, control, anchor = screen("retest-", held, a.retest_pairs)
+            passed = passed and confirmed
+            if panel and (passed or inspect):
+                matches = [("anchor", control, anchor)]
+                for family, opponents in (("history", rivals), ("field", a.field_opponent)):
+                    for i, opponent in enumerate(opponents):
+                        tag = family if i == 0 else f"{family}-{i}"
+                        opts = dict(pairs=a.retest_pairs, equal=family == "history")
+                        seed = held + a.retest_pairs
+                        new = play(tag, candidate, opponent, seed, **opts)
+                        old = play(tag + "-control", best, opponent, seed, **opts)
+                        result.update({tag: new["score"], tag + "_control": old["score"]})
+                        matches.append((family, old, new))
+                report = result["panel"] = compare(matches)
+                passed = passed and report["change"] >= -.02 and report["interval"][1] >= 0
         if passed:
             history.append(best)
             best = candidate.resolve()
