@@ -26,6 +26,21 @@
 
 视角从采样缓存写入权重和 ONNX 元数据，推理健康接口通过 `opponent_view` 声明。AI 房间核对规则及卡包指纹后，只向声明 `full` 的全流程策略提供额外局面，普通玩家和观战端的接口不变。旧版公开视角权重只可在对应旧引擎中做对照。
 
+### 战斗状态扩展
+
+自游戏分支 `56ceed21` 起，`effects` 存放非零的战斗层数、限制和致命保护。可区分绷带生效中和即将结算死亡。新增的状态使用独立的嵌入区间，自己和对手分开编码。旧模型依然要求配套旧引擎。
+
+如果从游戏提交 `8270673a` 的双阶段模型继续训练，先保留旧二进制，编译上述新版，再在仓库根目录运行以下命令。`PACK` 指向同一套已签名的原版模组和验签公钥，`OLD` 指向旧权重目录。
+
+```bash
+python -m tools.extend_phelren_effects --previous-engine "$OLD_BIN" --engine "$BIN" --game "$GAME" \
+  --vanilla "$PACK/Vanilla Cards.gtnmod" --public-key "$PACK/public.pem" \
+  --opening "$OLD/opening.pt" --battle "$OLD/battle.pt" \
+  --seed 3600001 --games 256 --out runs/effects-start
+```
+
+它把新嵌入初始化为零，用两套引擎重放相同行动，核对模组、原有局面、每次合法操作、策略分数和终局。抽样一致后写出训练起点及 `proof.json`。这项核对只适用于此次新增输入，无法证明其他版本的规则等价。游戏规则或牌池有实质变化时，另行适配和评估。后续采样、训练缓存、验证对局和 ONNX 导出都要使用新引擎产生的数据。
+
 ## 本地生成与训练
 
 在 GTN-AI 根目录运行。使用 Python 3.10+ 和含 CPU PyTorch、NumPy 的环境。示例用 Bash，构建时按实际目录设置 GAME 和 BIN。正式候选要显式指定与目标服匹配的签名原版包及其验签公钥。省略这两个参数可测试本地默认卡包，产物指纹可能不同。

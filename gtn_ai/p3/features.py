@@ -9,6 +9,10 @@ from zlib import crc32
 
 FORMAT = "gtn-p3-v1"
 VOCAB = 16384
+# The original card and action hash space must never move. Reserve a separate
+# strip for live combat effects so a new flag cannot overwrite a learned card.
+EFFECT_BUCKETS = 1024
+EMBEDDINGS = VOCAB + EFFECT_BUCKETS
 SCORE_TOLERANCE = 2e-5
 
 
@@ -33,10 +37,16 @@ def token(key, value=""):
     return crc32(f"{key}:{value}".encode()) % VOCAB
 
 
-def numbers(prefix, obj):
+@lru_cache(2048)
+def effect_token(side, key):
+    # Reserve adjacent, distinct IDs for effects on opposite seats.
+    return VOCAB + 2 * (token("layer", key) % (EFFECT_BUCKETS // 2)) + int(side == "opponent")
+
+
+def numbers(prefix, obj, feature=token):
     for key, x in obj.items():
         if isinstance(x, (int, float)) and x:
-            yield token(prefix, key), log1p(abs(x)) * (1 if x > 0 else -1)
+            yield feature(prefix, key), log1p(abs(x)) * (1 if x > 0 else -1)
 
 
 def card_features(card):
@@ -108,6 +118,8 @@ def state_features(obs):
         player = obs.get(side, {})
         yield from numbers(side, {k: v for k, v in player.items() if k != "player_id"})
         yield from numbers(side + ".status", player.get("statuses", {}))
+        if player.get("effects"):
+            yield from numbers(side, player["effects"], effect_token)
         if player.get("max_health") and player.get("health") is not None:
             yield token(side, "hp_ratio"), player["health"] / player["max_health"]
         for zone in ("hand", "revealed_hand", "equipment", "deck", "draft_picks", "discard", "exile"):

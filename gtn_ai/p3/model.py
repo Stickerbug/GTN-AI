@@ -7,7 +7,7 @@ from array import array
 import torch
 from torch import nn
 
-from .features import FORMAT, VOCAB, action_features, rules, state_features
+from .features import EMBEDDINGS, FORMAT, VOCAB, action_features, rules, state_features
 
 
 def encode(rows):
@@ -61,10 +61,12 @@ def batch(data, device, index=None):
 class Network(nn.Module):
     """Pool the complete offer into context so even a reroll can depend on its quality."""
 
-    def __init__(self):
+    def __init__(self, vocabulary=EMBEDDINGS):
         super().__init__()
+        if vocabulary not in (VOCAB, EMBEDDINGS):
+            raise ValueError("unexpected P3 embedding table size")
         d = 64
-        self.emb = nn.EmbeddingBag(VOCAB, d, mode="sum", include_last_offset=True)
+        self.emb = nn.EmbeddingBag(vocabulary, d, mode="sum", include_last_offset=True)
         self.state = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.SiLU())
         self.action = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.SiLU())
         self.context = nn.Sequential(nn.Linear(2 * d, d), nn.SiLU())
@@ -131,7 +133,7 @@ def load_policy(path, device="cpu"):
     saved = torch.load(path, map_location="cpu", weights_only=True)
     if saved["format"] != FORMAT or saved["digest"] != digest_of(saved["weights"]):
         raise ValueError("incompatible or invalid P3 checkpoint")
-    net = Network()
+    net = Network(saved["weights"]["emb.weight"].shape[0])
     net.load_state_dict(saved["weights"])
     return Policy(net.to(target), saved["fingerprint"], saved["digest"], target,
                   saved.get("opponent_view", "public"))
