@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import subprocess
 import sys
@@ -29,20 +30,26 @@ def paired_candidate(args, best, prior, stage, start, path):
     # All opponents only see public information during training.
     policy = lineup(args, best)
     rivals = [args.anchor, lineup(args, prior)] if prior else [args.anchor]
-    fixed = args.trials // (2 * len(rivals))
-    opponents = [(policy, args.trials - fixed * len(rivals))] + [(r, fixed) for r in rivals]
+    margin = args.close_margin if stage == "battle" else None
+    explore = args.random_trials if margin is not None else 0
+    count = args.trials - explore
+    fixed = count // (2 * len(rivals))
+    opponents = [(policy, count - fixed * len(rivals), margin)] + [(r, fixed, margin) for r in rivals]
+    if explore:
+        opponents.append((policy, explore, None))
     files = []
-    for i, (rival, count) in enumerate(opponents):
+    for i, (rival, size, gap) in enumerate(opponents):
         output = path / f"trial-{i}.jsonl.gz"
         cfg = argparse.Namespace(game=args.game, engine=args.engine, vanilla=args.vanilla,
-                                 public_key=args.public_key, output=output, stage=stage, trials=count,
+                                 public_key=args.public_key, output=output, stage=stage, trials=size, close_margin=gap,
                                  seed=start, policy_a=policy, policy_b=str(rival))
         report = collect(cfg)
         (path / f"trial-{i}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         start = report["next_seed"]
         files.append(str(output))
     try:
-        improve.main([*files, "--init", str(best), "--cache", str(args.cache), "--context",
+        options = ["--caution", "0.35"] if margin is not None else []
+        improve.main([*files, "--init", str(best), "--cache", str(args.cache), "--context", *options,
                       "--output", str(path / "candidate.pt"), "--seed", str(start)])
     except improve.NoImprovement as exc:
         return str(exc)
@@ -77,6 +84,8 @@ def main():
     p.add_argument("--stages", nargs="+", choices=STAGES, help="one paired intervention round per stage")
     p.add_argument("--cache", type=Path, help="full-view rehearsal cache for --stages")
     p.add_argument("--trials", type=int, default=4096, help="trial pairs per stage")
+    p.add_argument("--close-margin", type=float, help="compare close battle decisions within this logit gap")
+    p.add_argument("--random-trials", type=int, default=0, help="reserve part of --trials for unrestricted battle exploration")
     p.add_argument("--retest-pairs", type=int, help="fresh pairs to confirm a promotion (500 for --stages)")
     p.add_argument("--pairs", type=int, default=100, help="per evaluation; below 100 disables promotion")
     p.add_argument("--anchor", default="baseline", help="fixed opponent, e.g. v24:/path/to/model.onnx")
@@ -84,6 +93,10 @@ def main():
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
+    if a.close_margin is not None and ("battle" not in (a.stages or ()) or not 0 < a.close_margin < math.inf):
+        p.error("--close-margin requires a battle stage and a positive finite number")
+    if a.random_trials and (a.close_margin is None or not 0 < a.random_trials <= a.trials - 4):
+        p.error("--random-trials requires --close-margin and at least four focused trials")
     best = a.init.resolve(strict=True)
     import torch
     initial = torch.load(best, map_location="meta", weights_only=True)

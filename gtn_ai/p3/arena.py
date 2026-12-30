@@ -66,7 +66,7 @@ class Episode:
     def start(self, view):
         return {"seed": self.seed, "full_view": {"none": 0, "a": 1 << self.swapped, "both": 3}[view]}
 
-    def record(self, row, policy, index, logp, value, keep):
+    def record(self, row, policy, index, logp, value, keep, logits=None):
         actor = self.side(row)
         action = row["legal_actions"][index]
         self.actions[(actor, action["kind"])] += 1
@@ -255,7 +255,7 @@ def run(args, *, jobs=None):
                     if len(logits) != len(row["legal_actions"]) or not math.isfinite(value):
                         raise ValueError("invalid model output")
                     index, logp = choose(logits, ep.rng[side], samples[side])
-                    commands[i] = ep.record(row, identities[side], index, logp, value, record[side])
+                    commands[i] = ep.record(row, identities[side], index, logp, value, record[side], logits)
     result = report(scores, counts, identities, fingerprint, decisions, time.monotonic() - start, errors)
     result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
     return result

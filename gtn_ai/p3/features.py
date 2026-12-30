@@ -9,11 +9,12 @@ from zlib import crc32
 
 FORMAT = "gtn-p3-v1"
 VOCAB = 16384
+SCORE_TOLERANCE = 2e-5
 
 
 def greedy_index(scores):
     # Duplicate cards can be a few float32 ulps apart across batches and ONNX.
-    cutoff = float(max(scores)) - 2e-5
+    cutoff = float(max(scores)) - SCORE_TOLERANCE
     return next(i for i, score in enumerate(scores) if float(score) >= cutoff)
 
 

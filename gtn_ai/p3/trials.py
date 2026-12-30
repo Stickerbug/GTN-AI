@@ -4,13 +4,14 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import math
 import random
 import tempfile
 from collections import Counter
 from pathlib import Path
 
 from .arena import Episode, run
-from .features import opponent_view
+from .features import SCORE_TOLERANCE, action_features, greedy_index, opponent_view
 
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
 
@@ -24,24 +25,51 @@ def stage(row):
             "mulligan_submit": "mulligan"}.get(kind, "edit")
 
 
+def challenger(row, logits, chosen, margin):
+    """Find the runner-up among moves distinguishable by the policy."""
+    if logits is None:
+        raise ValueError("close decisions require a neural policy in seat A")
+
+    def features(j):
+        return sorted(action_features(row["observation"], row["legal_actions"][j]))
+
+    # Ignore identical copies in different slots, with the same tie-breaking
+    # tolerance as the exported policy. Only encode the contenders.
+    cutoff = logits[chosen] - margin - SCORE_TOLERANCE
+    remaining = list(logits)
+    remaining[chosen] = -math.inf
+    if max(remaining) < cutoff:
+        return None
+    original = features(chosen)
+    while max(remaining) >= cutoff:
+        i = greedy_index(remaining)
+        if features(i) != original:
+            return i
+        remaining[i] = -math.inf
+    return None
+
+
 class Trial(Episode):
     """A pair uses the same seed, same seats and same policies, unlike a match evaluation."""
 
-    def __init__(self, seed, phase, arm, pair, emit):
+    def __init__(self, seed, phase, arm, pair, emit, margin=None):
         super().__init__(seed, seed % 2)
         self.phase, self.arm, self.pair, self.emit = phase, arm, pair, emit
         self.probe = random.Random(f"intervention/{phase}/{seed}")
         self.skip = None
         self.changed = False
+        self.margin = margin
 
-    def record(self, row, policy, index, logp, value, keep):
+    def record(self, row, policy, index, logp, value, keep, logits=None):
         if not self.changed and self.side(row) == 0 and stage(row) == self.phase:
             if self.skip is None:
                 # Sample a depth before observing any later menu or the result.
                 if self.phase == "draft":
                     self.skip = self.probe.randrange(max(1, row["observation"]["self"]["draft_target"]))
                 elif self.phase == "battle":
-                    self.skip = int(self.probe.expovariate(1 / 9))
+                    # Leave room for the scan to pass uninteresting menus.
+                    mean = 5 if self.margin is not None else 9
+                    self.skip = int(self.probe.expovariate(1 / mean))
                 else:
                     self.skip = 0
             if self.skip:
@@ -49,8 +77,13 @@ class Trial(Episode):
             else:
                 if opponent_view(row["observation"]) != "full":
                     raise ValueError("trial seat does not have the requested opponent view")
-                alt = self.probe.randrange(len(row["legal_actions"]) - 1)
-                alt += int(alt >= index)
+                if self.margin is None:
+                    alt = self.probe.randrange(len(row["legal_actions"]) - 1)
+                    alt += int(alt >= index)
+                else:
+                    alt = challenger(row, logits, index, self.margin)
+                    if alt is None:
+                        return super().record(row, policy, index, logp, value, False)
                 sample = dict(row, seed=self.seed, stage=self.phase, policy=policy, original=index, other=alt)
                 if self.pair.setdefault("sample", sample) != sample:
                     raise ValueError(f"paired decision mismatch for {self.seed}")
@@ -72,6 +105,9 @@ class Trial(Episode):
 
 def collect(args):
     counts = Counter()
+    margin = getattr(args, "close_margin", None)
+    if margin is not None and (not 0 < margin < math.inf or args.stage != "battle"):
+        raise ValueError("a positive close margin is only supported for battle")
 
     def emit(row):
         counts["compared"] += 1
@@ -82,7 +118,7 @@ def collect(args):
         for seed in range(args.seed, args.seed + args.trials):
             pair = {}
             for arm in (0, 1):
-                yield Trial(seed, args.stage, arm, pair, emit)
+                yield Trial(seed, args.stage, arm, pair, emit, margin)
 
     cfg = argparse.Namespace(**vars(args))
     cfg.output, cfg.games, cfg.workers, cfg.batch = None, 2 * args.trials, 1, 64
@@ -95,7 +131,7 @@ def collect(args):
         if report["errors"] or report["games"] != 2 * args.trials:
             raise RuntimeError(f"discard incomplete trials: {report['errors'][:3]}")
         args.output.hardlink_to(archive)
-    return dict(counts, games=report["games"], stage=args.stage, seed=args.seed,
+    return dict(counts, games=report["games"], stage=args.stage, seed=args.seed, close_margin=margin,
                 next_seed=args.seed + args.trials, policies=report["policies"],
                 fingerprint=report["fingerprint"])
 
@@ -109,6 +145,7 @@ def main():
     cli.add_argument("--seed", type=int, required=True)
     cli.add_argument("--trials", type=int, required=True)
     cli.add_argument("--stage", choices=STAGES, required=True)
+    cli.add_argument("--close-margin", type=float, help="battle only: compare distinct top moves within this logit gap")
     cli.add_argument("--output", required=True, type=Path)
     args = cli.parse_args()
     if args.trials < 1 or not 0 <= args.seed <= 2**64 - args.trials:

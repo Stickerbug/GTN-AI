@@ -11,7 +11,7 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
-from .features import FORMAT, action_features, opponent_view, rules
+from .features import FORMAT, action_features, greedy_index, opponent_view, rules
 from .model import batch, digest_of, encode, load_policy
 from .train import batches, save_epoch
 from .trials import stage
@@ -31,6 +31,7 @@ def read_trials(paths, policy, previous=()):
                 if (row["seed"] in seen or stage(row) != focus or row["stage"] != focus
                         or rules(row) != policy.fingerprint or opponent_view(row["observation"]) != "full"
                         or row["original"] == row["other"]
+                        or any(not 0 <= row[key] < len(row["legal_actions"]) for key in ("original", "other"))
                         or not {row["control"], row["treatment"]} <= {0, 0.5, 1}):
                     raise ValueError("duplicate seed, incompatible trial or mixed stages")
                 seen.add(row["seed"])
@@ -67,7 +68,7 @@ def fit(rows, ridge, extra):
     inverse = torch.linalg.inv(gram)
     coef = inverse @ (features.T @ outcome)
     noise = (outcome - features @ coef).square().mean()
-    return x, offsets, coef, inverse * noise
+    return x, offsets, features, coef, inverse * noise
 
 
 @torch.no_grad()
@@ -81,10 +82,26 @@ def targets(rows, data, net, args, current):
         x, _ = net.representations(features, states, actions, valid)
         if len(reference) < current:
             scores = net.score(x).squeeze(-1).masked_fill(~valid, -1e9)
-            reference.extend(scores.argmax(1).tolist())
+            reference.extend(map(greedy_index, scores.tolist()))
         if args.context:
             extra.append(x[valid].tanh())
-    x, offsets, coef, cov = fit(rows, args.ridge, extra)
+    x, offsets, differences, coef, cov = fit(rows, args.ridge, extra)
+    if stage(rows[0]) == "battle":
+        # Focused trials compare near ties. Extrapolating to the whole menu
+        # can label untested actions (e.g. healing the opponent) as optimal.
+        pairs = torch.tensor([(r["original"], r["other"]) for r in rows[:current]])
+        if pairs[:, 0].tolist() != reference[:current]:
+            raise ValueError("battle trials must use the initial policy, pass older pairs via --evidence")
+        delta = differences[:current]
+        # Smooth preference around the uncertainty threshold. Weak evidence
+        # should not teach the network that one move is always correct.
+        error = ((delta @ cov) * delta).sum(1).clamp_min(0).sqrt()
+        strength = (delta @ coef) / error.clamp_min(1e-6) - args.caution
+        changed = int((strength > 0).sum())
+        if not changed:
+            raise NoImprovement("no supported changes in the paired evidence")
+        return (pairs, (2 * strength).sigmoid()), changed
+
     labels = []
     changed = 0
     # Historical pairs inform the payoff estimate but their old menu
@@ -135,6 +152,7 @@ def main(argv=None):
     data = encode(rows)
     labels, changed = targets(rows, data, policy.net, args, current)
     summary = dict(stage=stage(rows[0]), trials=current, revised=changed, context=args.context,
+                   seed=args.seed, ridge=args.ridge, caution=args.caution, epochs=args.epochs, lr=args.lr,
                    outcome_changes=sum(r["control"] != r["treatment"] for r in rows[:current]))
     if args.evidence:
         summary["historical"] = len(rows) - current
@@ -155,7 +173,15 @@ def main(argv=None):
             old, value = net(*inputs)
             retain = F.kl_div((old / 2).log_softmax(-1), (scores / 2).softmax(-1), reduction="batchmean")
             logits, _ = net(*batch(data, "cpu", ids))
-            loss = F.cross_entropy(logits, labels[ids]) + 4 * retain + F.mse_loss(value, values)
+            if summary["stage"] == "battle":
+                pairs, probability = labels
+                # Normalize over every legal action, assigning probability
+                # mass only to the two choices played through to the end.
+                first, second = logits.log_softmax(-1).gather(1, pairs[ids]).unbind(1)
+                task = -torch.lerp(first, second, probability[ids]).mean()
+            else:
+                task = F.cross_entropy(logits, labels[ids])
+            loss = task + 4 * retain + F.mse_loss(value, values)
             if not torch.isfinite(loss):
                 raise ValueError("nonfinite update")
             optimizer.zero_grad(set_to_none=True)
