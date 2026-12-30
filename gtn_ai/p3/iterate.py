@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from .arena import run
-from .trials import STAGES, collect
+from .trials import DRAFT_TARGETS, STAGES, collect
 
 
 def lineup(args, checkpoint):
@@ -51,6 +51,8 @@ def paired_candidate(args, best, prior, stage, start, path):
         files.append(str(output))
     try:
         options = ["--context"] if args.context else []
+        if stage == "draft":
+            options.extend(["--draft-targets", args.draft_targets])
         if args.ridge is not None:
             options.extend(["--ridge", str(args.ridge)])
         if args.caution is not None:
@@ -93,6 +95,7 @@ def main():
     p.add_argument("--cache", type=Path, help="full-view rehearsal cache for --stages")
     p.add_argument("--trials", type=int, default=4096, help="trial pairs per stage")
     p.add_argument("--processes", type=int, default=1, help="parallel CPU collectors for --stages")
+    p.add_argument("--draft-targets", choices=DRAFT_TARGETS, default="all")
     p.add_argument("--context", action=argparse.BooleanOptionalAction, default=True,
                    help="use the incumbent's frozen representation for paired effect estimates")
     p.add_argument("--ridge", type=float, help="regularization for paired action effects")
@@ -108,6 +111,8 @@ def main():
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
+    if a.draft_targets != "all" and "draft" not in (a.stages or ()):
+        p.error("--draft-targets requires a draft stage")
     if not 1 <= a.processes <= 64 or (a.processes > 1 and not a.stages):
         p.error("--processes needs --stages and a count between 1 and 64")
     if a.ridge is not None and not (a.stages and 0 < a.ridge < math.inf):

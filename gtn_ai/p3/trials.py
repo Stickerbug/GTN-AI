@@ -15,6 +15,7 @@ from .arena import Episode, run
 from .features import SCORE_TOLERANCE, action_features, greedy_index, opponent_view
 
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
+DRAFT_TARGETS = ("all", "cards", "tested")
 
 
 def stage(row):

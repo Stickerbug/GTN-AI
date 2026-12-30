@@ -16,7 +16,7 @@ from .arena import decode_batch
 from .features import FORMAT, VOCAB, greedy_index, opponent_view, rules
 from .model import _ranges, batch, device_for, digest_of, encode, load_policy
 from .train import batches, save_epoch
-from .trials import stage
+from .trials import DRAFT_TARGETS, stage
 
 
 class NoImprovement(ValueError):
@@ -76,6 +76,9 @@ def pack_trials(args, policy):
     def consume(paths):
         for row in read_trials(paths, policy, rows, one_step=args.one_step):
             rows.append({k: row[k] for k in ("stage", "seed", "original", "other", "control", "treatment")})
+            if args.draft_targets == "cards":
+                rows[-1]["reroll"] = next((i for i, a in enumerate(row["legal_actions"])
+                                            if a["kind"] == "draft_reroll"), None)
             yield row
 
     def menus():
@@ -177,7 +180,21 @@ def targets(rows, data, net, args, current):
         delta = x[offsets[i]:offsets[i + 1]] - x[offsets[i] + old]
         error = ((delta @ cov) * delta).sum(1).clamp_min(0).sqrt()
         gain = delta @ coef - args.caution * error
-        best = int(gain.argmax()) if gain.max() > 0 else old
+        row = rows[i]
+        if args.draft_targets == "tested":
+            # Require an actual rollout of the proposed replacement at this menu.
+            if old != row["original"]:
+                raise ValueError("tested targets need the incumbent's picks; pass older trials via --evidence")
+            alt = row["other"]
+            best = alt if gain[alt] > 0 else old
+        elif row.get("reroll") == old:
+            best = old
+        else:
+            # A redraw spends a shared budget. An average across pools and
+            # remaining picks can erase the incumbent's timing policy.
+            if row.get("reroll") is not None:
+                gain[row["reroll"]] = -math.inf
+            best = int(gain.argmax()) if gain.max() > 0 else old
         changed += int(best != old)
         labels.append(best)
     if not changed:
@@ -199,6 +216,8 @@ def main(argv=None):
     p.add_argument("--lr", type=float, default=.001)
     p.add_argument("--ridge", type=float, default=12)
     p.add_argument("--caution", type=float, default=1.)
+    p.add_argument("--draft-targets", choices=DRAFT_TARGETS, default="all",
+                   help="consider all moves, preserve reroll labels, or compare only played alternatives")
     p.add_argument("--one-step", action="store_true", help="ignore all follow-ups for a matched ablation")
     p.add_argument("--context", action="store_true", help="condition action effects on the current position")
     args = p.parse_args(argv)
@@ -214,12 +233,16 @@ def main(argv=None):
             or policy.opponent_view != "full"):
         p.error("expected a full-view policy and matching rehearsal data")
     rows, data, current = pack_trials(args, policy)
+    if args.draft_targets != "all" and rows[0]["stage"] != "draft":
+        p.error("--draft-targets requires draft trials")
     labels, changed = targets(rows, data, policy.net, args, current)
     summary = dict(stage=rows[0]["stage"], trials=current, revised=changed, context=args.context,
                    seed=args.seed, ridge=args.ridge, caution=args.caution, epochs=args.epochs, lr=args.lr,
                    outcome_changes=sum(r["control"] != r["treatment"] for r in rows[:current]))
     summary["roots"] = len({r["seed"] for r in rows[:current]})
     summary["device"] = str(args.device)
+    if summary["stage"] == "draft":
+        summary["draft_targets"] = args.draft_targets
     if args.evidence:
         summary["historical"] = len(rows) - current
     print(json.dumps(summary), flush=True)
