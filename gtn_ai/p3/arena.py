@@ -221,10 +221,12 @@ def run(args, *, jobs=None, continuation=None):
         names.append(continuation)
         samples.append(False)
 
-    def controller(ep, side):
+    def controller(ep, side, row):
         # A different public-view policy can finish a saved line for B.
         # No seat, visibility mask, history or game state changes.
-        return 2 if continuation and side == 1 and ep.alternate else side
+        # A draft fork must finish the same draft and mulligan before
+        # changing who plays the resulting hand.
+        return 2 if continuation and side == 1 and ep.alternate and row["observation"]["round"] else side
 
     shared_opening = getattr(args, "shared_opening", False)
     if shared_opening and (any(samples) or args.games or args.output):
@@ -319,7 +321,7 @@ def run(args, *, jobs=None, continuation=None):
                     continue
                 decisions += 1
                 side = ep.side(row)
-                actor = controller(ep, side)
+                actor = controller(ep, side, row)
                 name = names[actor]
                 default = row.pop("baseline")
                 if shared_opening and row["observation"]["round"] == 0:
@@ -342,7 +344,7 @@ def run(args, *, jobs=None, continuation=None):
                     side = ep.side(row)
                     if len(logits) != len(row["legal_actions"]) or not math.isfinite(value):
                         raise ValueError("invalid model output")
-                    actor = controller(ep, side)
+                    actor = controller(ep, side, row)
                     index, logp = choose(logits, ep.rng[side], samples[actor])
                     commands[i] = ep.record(row, identities[actor], index, logp, value, record[side], logits)
     result = report(scores, counts, identities[:2], fingerprint, decisions, time.monotonic() - start, errors)

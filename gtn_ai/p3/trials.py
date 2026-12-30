@@ -57,7 +57,7 @@ class Trial(Episode):
     """A pair uses the same seed, same seats and same policies, unlike a match evaluation."""
 
     def __init__(self, seed, phase, emit, margin=None, followup=None, sites=1, contrast=None, rate=1.,
-                 positions=None, proposer=None, continuation=False):
+                 positions=None, proposer=None, continuation=False, random_seats=()):
         super().__init__(seed, seed % 2)
         self.phase, self.emit, self.margin = phase, emit, margin
         self.contrast, self.rate = contrast, rate
@@ -65,6 +65,11 @@ class Trial(Episode):
         self.proposer = proposer
         self.continuation, self.alternate = continuation, False
         self.timeline, self.starts = [], []
+        self.deals = {} if continuation and phase == "draft" else None
+        # Random opening policies draw in Python. The Rust checkpoint
+        # covers the engine only, so keep their pre-choice states alongside it.
+        self.random_states = {i: self.rng[i].getstate() for i in random_seats}
+        self.saved_states = []
         self.probe = random.Random(f"intervention/{phase}/{seed}")
         self.skip = self.draft_points = None
         self.visited = 0
@@ -175,29 +180,44 @@ class Trial(Episode):
                                              original=index, other=alt))
                     self.next_choice = self.followup is not None
                     save = True
-        if self.positions is not None and not self.alternate and self.side(row) == 0:
-            if self.phase == "draft":
-                if stage(row) == "mulligan":
-                    self.timeline.append(lineup(row["observation"]))
-            elif row["observation"]["round"]:
+        if (self.positions is not None or self.deals is not None) and self.side(row) == 0:
+            if self.phase == "draft" and stage(row) == "mulligan":
+                self.timeline.append(lineup(row["observation"]))
+            elif self.phase == "battle" and not self.alternate and row["observation"]["round"]:
                 if save:
                     self.starts.append(len(self.timeline))
                 self.timeline.append(snapshot(row["observation"]))
+        if self.random_states and self.point is None and not row["observation"]["round"]:
+            if save:
+                self.saved_states.append(self.random_states.copy())
+            actor = self.side(row)
+            if actor in self.random_states:
+                self.random_states[actor] = self.rng[actor].getstate()
         action = super().record(row, policy, index, logp, value, False)
         return {"save": action, "point": len(self.samples) - 1} if save else action
 
+    def finish_trace(self, score):
+        if self.phase == "draft":
+            if len(self.timeline) != 1:
+                raise ValueError("expected one opening hand per draft continuation")
+            deal = self.timeline.pop()
+            if self.deals is not None:
+                key = None if self.arm == "rival_control" else self.point
+                if self.alternate and self.deals[key] != deal:
+                    raise ValueError("opponent continuation changed the opening deal")
+                self.deals[key] = deal
+            line = (self.seed, self.point, score, deal)
+        else:
+            starts = self.starts if self.point is None else []
+            line = (self.seed, self.point, score, starts, self.timeline)
+        if self.positions is not None and not self.alternate:
+            self.positions.write(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n")
+        self.timeline.clear()
+
     def finish(self, winner, stream):
         score = super().finish(winner, stream)
-        if self.positions is not None and not self.alternate:
-            if self.phase == "draft":
-                if len(self.timeline) != 1:
-                    raise ValueError("expected one opening hand per draft continuation")
-                line = (self.seed, self.point, score, self.timeline[0])
-            else:
-                starts = self.starts if self.point is None else []
-                line = (self.seed, self.point, score, starts, self.timeline)
-            self.positions.write(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n")
-            self.timeline.clear()
+        if self.deals is not None or (self.positions is not None and not self.alternate):
+            self.finish_trace(score)
         if not self.samples:
             return score
         if self.point is None:
@@ -206,9 +226,11 @@ class Trial(Episode):
             for i, row in reversed(list(enumerate(self.samples))):
                 row["control"] = score
                 if self.continuation:
-                    # The original win is not a valid control after changing B.
-                    # Replay BOTH actions from exactly this checkpoint.
-                    self.replays.extend(((i, "rival_treatment"), (i, "rival_control")))
+                    self.replays.append((i, "rival_treatment"))
+                    # All draft checkpoints share a single unchanged line
+                    # up to turn one. Battle continuations start at different turns.
+                    if not i or self.phase == "battle":
+                        self.replays.append((i, "rival_control"))
                 self.replays.append((i, "treatment"))
                 branch = row.get("followups", {}).get("control")
                 if branch is not None:
@@ -219,7 +241,11 @@ class Trial(Episode):
             if self.restoring or (branch is not None and self.next_choice):
                 raise ValueError(f"missing replay decision for {self.seed}")
             if self.arm not in self.sample:
-                self.sample[self.arm] = score
+                if self.arm == "rival_control" and self.phase == "draft":
+                    for sample in self.samples:
+                        sample[self.arm] = score
+                else:
+                    self.sample[self.arm] = score
                 if branch is not None:
                     branch["control"] = score
                     self.replays.append((self.point, self.arm))
@@ -235,6 +261,9 @@ class Trial(Episode):
 
     def resume(self):
         if self.restoring:
+            if self.saved_states:
+                for side, state in self.saved_states[self.point].items():
+                    self.rng[side].setstate(state)
             return {"resume": True, "point": self.point}
 
 
@@ -331,8 +360,8 @@ def _collect(args):
         if proposer.opponent_view != "full":
             raise ValueError("a proposed move requires a full-view policy")
     continuation = getattr(args, "continuation_b", None)
-    if continuation is not None and (not continuation or args.stage != "battle" or followup is not None):
-        raise ValueError("continuation comparisons require one-step battle trials")
+    if continuation is not None and (not continuation or args.stage not in ("draft", "battle") or followup is not None):
+        raise ValueError("continuation comparisons require draft or one-step battle trials")
     recorded = getattr(args, "record_positions", False)
     if recorded and (args.stage not in ("battle", "draft") or followup is not None):
         raise ValueError("position targets require draft or battle trials without follow-ups")
@@ -368,13 +397,19 @@ def _collect(args):
         trace = (gzip.open(positions_path(archive), "xt", encoding="utf-8", compresslevel=1)
                  if recorded else nullcontext())
         with gzip.open(archive, "xt", encoding="utf-8", compresslevel=2) as out, trace as positions:
+            random_seats = [i for i, name in enumerate((cfg.policy_a, cfg.policy_b))
+                            if args.stage in ("opening", "draft")
+                            and (name == "random-draft" or name.startswith("v24-random:"))]
             jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate, positions,
-                          proposer, bool(continuation))
+                          proposer, bool(continuation), random_seats)
                     for seed in range(args.seed, args.seed + args.trials))
             report = run(cfg, jobs=jobs, continuation=continuation)
         if continuation:
             counts["continuation"] = report["continuation"]
-        expected = args.trials + counts["compared"] * (3 if continuation else 1) + counts["followups"]
+        expected = args.trials + counts["compared"] + counts["followups"]
+        if continuation:
+            controls = counts["sampled_games"] if args.stage == "draft" else counts["compared"]
+            expected += controls + counts["compared"]
         if report["errors"] or report["games"] != expected:
             raise RuntimeError(f"discard incomplete trials: {report['errors'][:3]}")
         publish(archive, args)
@@ -410,7 +445,8 @@ def main():
                      help="save final deals or battle continuations as .positions.gz")
     cli.add_argument("--align-draft", action="store_true",
                      help="pair random draws by seat and offer in opening or draft trials")
-    cli.add_argument("--continuation-b", help="replay each battle decision both ways with a second public opponent")
+    cli.add_argument("--continuation-b",
+                     help="play both lines against a second public opponent, switching after setup for draft trials")
     cli.add_argument("--proposer", type=Path,
                      help="compare decisions where another stage checkpoint prefers a different move")
     cli.add_argument("--output", required=True, type=Path)

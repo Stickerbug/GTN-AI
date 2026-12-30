@@ -301,6 +301,21 @@ python -m gtn_ai.p3.rank runs/switch.jsonl.gz --positions runs/switch.positions.
 
 `rank` 默认沿用原对手的结果。上例把原对手的估计和第二位对手的终局得分差按 60% 和 40% 混合，每个决策只算一次。启用混合时，所有输入都要有两种续打结果。辅助局面轨迹只记录原对手的分支，便于与原训练直接对比。此试验不能与 `--followup-margin` 同用。换对手续打用于分析局部决策，完整策略仍要分别进行独立对局复测。
 
+### 区分对手的组牌习惯和出牌习惯
+
+组牌时也能用 `--continuation-b`。例如想知道某种选牌在换人操作同一副牌后是否仍有优势，可以这样收集对照。
+
+```bash
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage draft --align-draft --sites 4 \
+  --policy-a 'runs/draft.pt|runs/ranked.pt' --policy-b 'runs/draft.pt|runs/ranked.pt' \
+  --continuation-b runs/previous-battle.pt --seed 8190001 --trials 1024 \
+  --record-positions --output runs/draft-switch.jsonl.gz
+```
+
+在每条分支内，B 由原策略完成组牌与换牌，第一回合起才换对手。模拟器逐条核对初始手牌和牌堆。使用随机组牌对照时，同时恢复两边的选牌随机数状态。原选和改选允许产生不同的牌组，各自与换人后的同一条分支比较。
+
+同一原局的所有选牌点共用一次换人后的原选结局。若一局抽到 4 个选牌点，只需再打 5 条分支。用 `treatment - control` 和 `rival_treatment - rival_control` 比较两位对手下的收益。组牌训练默认只用原对手的结果，换人结果供分析。要检验不同的组牌习惯，还需另换 `--policy-b` 的组牌策略。
+
 ### 反制还是留牌
 
 ```bash
