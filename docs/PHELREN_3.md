@@ -72,11 +72,25 @@ python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --candidate runs/draft
 
 组牌采样按剩余选牌数与可用刷新次数之和抽取决策序号，避免前面刷新后练不到最后几张牌。未用完刷新次数时，超出实际局长的序号不产生样本。所有阶段都可用 `--close-margin` 对比分数接近的不同选择，`iterate` 的 `--random-trials` 预留一部分随机探索。各阶段分差量级不同，建议分开采样。只有战斗可试同回合的第二步。
 
+想知道是否值得消耗一次机会时，在 `trials` 用 `--contrast` 指定比较对象。战斗的 `response` 比较反制与放弃反制，`end_turn` 比较出牌或触发装备与结束回合。组牌的 `draft_reroll` 比较拿牌与重抽。原动作已是放弃、结束或重抽时，另一条路线选择模型打分最高的其余合法动作。否则用 `--contrast-rate` 控制抽查比例，默认全采。这个比例只影响取样，不影响正常对局。不能和 `--close-margin` 同用。
+
 在 `trials` 或 `iterate` 中设置 `--sites 3`，可在一局组牌或战斗中抽取最多三个位置。离线引擎在原局保存局面，打完后分别回到各个位置尝试另一种选择。每条分支从原局出发，前一个位置的改选不会带到后一个位置。后续选择也不会重复成为原局的抽样点。默认一个位置，支持多个位置的引擎会声明上限，目前每局最多八个。
 
 `--trials` 仍指不同开局种子数。`sampled_games` 是至少采到一个位置的原局数，`compared` 为实际比较的位置数。含两步分支时，完整局数等于原局数加上 `compared` 和 `followups`。同一局所有位置一起写入一行，共享一次原局成绩。它们不是独立战绩，验证时必须按种子分组，晋级只看独立换座复测。
 
 `iterate` 默认在估计收益时使用旧模型的局面特征。组牌可以试 `--no-context --ridge 96 --caution 0.4`，仅依据动作特征估计两项选择的收益差。部署时网络仍然读取完整局面。`--ridge` 越大，越抑制少量记录造成的极端估计。`--caution` 越大，改选需要的证据越强。单独调用 `improve` 时默认关闭 `--context`。
+
+也可直接用两条路线的结果训练。在 `improve` 或 `iterate --stages` 中指定 `--preference-weight 3 --epochs 3 --lr 0.0006`，只调整实测动作相对于原模型的偏好。胜负相反时权重为 1，胜负与平局之间的比较权重为 0.5，同分不贡献偏好梯度。该参数控制偏好损失相对旧策略约束的权重。每条记录的原动作必须与起始模型相符。此方法不使用历史样本、回归估计或额外推理网络，仍需独立复测。
+
+```bash
+P='runs/draft.pt|runs/battle.pt'
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast response --sites 4 \
+  --policy-a "$P" --policy-b "$P" --seed 1100001 --trials 1536 --output runs/response.jsonl.gz
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast end_turn --contrast-rate .21 --sites 4 \
+  --policy-a "$P" --policy-b "$P" --seed 1102001 --trials 1024 --output runs/tempo.jsonl.gz
+python -m gtn_ai.p3.improve runs/{response,tempo}.jsonl.gz --init runs/battle.pt --cache runs/open \
+  --preference-weight 3 --epochs 3 --lr .0006 --seed 1104001 --output runs/challenger.pt
+```
 
 训练组牌时可用 `--draft-targets cards` 保留原策略对是否刷新的判断，训练它在决定拿牌时挑更好的牌。刷新消耗全局次数，不同候选池、剩余轮数下的价值并不相同。此选项只限制训练标签，推理仍由同一网络选择，实际刷新次数可能小幅变化。`--draft-targets tested` 只允许改成在该局面实际打完对照的另一项，包含刷新。此时采样的原选项必须与初始策略一致，较早版本的样本放到 `--evidence`。默认 `all` 会在整个菜单估计各选项。可在 `improve` 或包含 `draft` 的 `iterate` 中选择。
 

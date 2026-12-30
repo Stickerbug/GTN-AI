@@ -50,15 +50,23 @@ def paired_candidate(args, best, prior, stage, start, path):
         start = report["next_seed"]
         files.append(str(output))
     try:
-        options = ["--context"] if args.context else []
-        if stage == "draft":
-            options.extend(["--draft-targets", args.draft_targets])
-        if args.ridge is not None:
-            options.extend(["--ridge", str(args.ridge)])
-        if args.caution is not None:
-            options.extend(["--caution", str(args.caution)])
-        elif stage == "battle" and margin is not None:
-            options.extend(["--caution", "0.35"])
+        options = []
+        if args.preference_weight is not None:
+            options.extend(["--preference-weight", str(args.preference_weight)])
+        else:
+            if args.context is not False:
+                options.append("--context")
+            if stage == "draft":
+                options.extend(["--draft-targets", args.draft_targets])
+            if args.ridge is not None:
+                options.extend(["--ridge", str(args.ridge)])
+            if args.caution is not None:
+                options.extend(["--caution", str(args.caution)])
+            elif stage == "battle" and margin is not None:
+                options.extend(["--caution", "0.35"])
+        for option in ("epochs", "lr"):
+            if (value := getattr(args, option)) is not None:
+                options.extend(["--" + option, str(value)])
         improve.main([*files, "--init", str(best), "--cache", str(args.cache), "--device", args.device, *options,
                       "--output", str(path / "candidate.pt"), "--seed", str(start)])
     except improve.NoImprovement as exc:
@@ -96,8 +104,11 @@ def main():
     p.add_argument("--trials", type=int, default=4096, help="trial pairs per stage")
     p.add_argument("--processes", type=int, default=1, help="parallel CPU collectors for --stages")
     p.add_argument("--draft-targets", choices=DRAFT_TARGETS, default="all")
-    p.add_argument("--context", action=argparse.BooleanOptionalAction, default=True,
+    p.add_argument("--context", action=argparse.BooleanOptionalAction,
                    help="use the incumbent's frozen representation for paired effect estimates")
+    p.add_argument("--preference-weight", type=float, help="learn paired preferences directly instead of fitting effects")
+    p.add_argument("--epochs", type=int, help="epochs per paired update")
+    p.add_argument("--lr", type=float, help="learning rate for paired updates")
     p.add_argument("--ridge", type=float, help="regularization for paired action effects")
     p.add_argument("--caution", type=float, help="uncertainty penalty for paired action effects")
     p.add_argument("--sites", type=int, default=1, help="share an original game across draft or battle trials")
@@ -111,6 +122,15 @@ def main():
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
+    if a.preference_weight is not None:
+        if not a.stages or not 0 < a.preference_weight < math.inf:
+            p.error("--preference-weight requires --stages and a finite positive number")
+        if a.context or a.ridge is not None or a.caution is not None or a.draft_targets != "all":
+            p.error("preference updates do not use the regression teacher")
+    if a.epochs is not None and (not a.stages or a.epochs < 1):
+        p.error("--epochs requires --stages and a positive count")
+    if a.lr is not None and (not a.stages or not 0 < a.lr < math.inf):
+        p.error("--lr requires --stages and a finite positive number")
     if a.draft_targets != "all" and "draft" not in (a.stages or ()):
         p.error("--draft-targets requires a draft stage")
     if not 1 <= a.processes <= 64 or (a.processes > 1 and not a.stages):

@@ -15,6 +15,7 @@ from .arena import Episode, run
 from .features import SCORE_TOLERANCE, action_features, greedy_index, opponent_view
 
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
+CONTRASTS = {"response": "battle", "end_turn": "battle", "draft_reroll": "draft"}
 DRAFT_TARGETS = ("all", "cards", "tested")
 
 
@@ -54,9 +55,10 @@ def challenger(row, logits, chosen, margin):
 class Trial(Episode):
     """A pair uses the same seed, same seats and same policies, unlike a match evaluation."""
 
-    def __init__(self, seed, phase, emit, margin=None, followup=None, sites=1):
+    def __init__(self, seed, phase, emit, margin=None, followup=None, sites=1, contrast=None, rate=1.):
         super().__init__(seed, seed % 2)
         self.phase, self.emit, self.margin = phase, emit, margin
+        self.contrast, self.rate = contrast, rate
         self.probe = random.Random(f"intervention/{phase}/{seed}")
         self.skip = self.draft_points = None
         self.visited = 0
@@ -69,7 +71,27 @@ class Trial(Episode):
     def sample(self):
         return self.samples[-1 if self.point is None else self.point]
 
+    def contrast_action(self, actions, index, logits):
+        # Pair actual use with passing in the same response window, or an
+        # actual pick/play with redrawing or ending the turn.
+        if logits is None:
+            raise ValueError("contrasts require a neural policy in seat A")
+        if self.contrast == "response":
+            default = next((i for i, a in enumerate(actions)
+                            if a["kind"] == "respond" and a["payload"].get("hand_slot") is None), None)
+        else:
+            default = next((i for i, a in enumerate(actions) if a["kind"] == self.contrast), None)
+        if default is None:
+            return None
+        if index != default:
+            return default if self.rate == 1 or self.probe.random() < self.rate else None
+        scores = list(logits)
+        scores[index] = -math.inf
+        return greedy_index(scores)
+
     def alternative(self, row, index, logits):
+        if self.contrast:
+            return self.contrast_action(row["legal_actions"], index, logits)
         # Choose positions without looking at any later menus or outcomes.
         if self.phase == "draft":
             if self.draft_points is None:
@@ -233,6 +255,12 @@ def _collect(args):
     if followup is not None and args.stage != "battle":
         raise ValueError("a same-turn follow-up requires a battle decision")
 
+    contrast = getattr(args, "contrast", None)
+    rate = getattr(args, "contrast_rate", 1.)
+    if contrast and (CONTRASTS.get(contrast) != args.stage or margin is not None):
+        raise ValueError("contrast requires the matching stage and no close margin")
+    if not 0 <= rate <= 1 or (rate != 1 and not contrast):
+        raise ValueError("contrast rate requires a contrast and a probability in [0,1]")
     sites = getattr(args, "sites", 1)
     if sites < 1 or (sites > 1 and args.stage not in ("draft", "battle")):
         raise ValueError("multiple checkpoints require a draft or battle stage")
@@ -248,7 +276,7 @@ def _collect(args):
         packet = rows[0] if len(rows) == 1 else {"seed": rows[0]["seed"], "sites": rows}
         out.write(json.dumps(packet, ensure_ascii=False, separators=(",", ":")) + "\n")
 
-    jobs = (Trial(seed, args.stage, emit, margin, followup, sites)
+    jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate)
             for seed in range(args.seed, args.seed + args.trials))
     cfg = argparse.Namespace(**vars(args))
     cfg.output, cfg.games, cfg.workers, cfg.batch = None, args.trials, 1, 64
@@ -262,7 +290,7 @@ def _collect(args):
         if report["errors"] or report["games"] != args.trials + counts["compared"] + counts["followups"]:
             raise RuntimeError(f"discard incomplete trials: {report['errors'][:3]}")
         args.output.hardlink_to(archive)
-    return dict(counts, games=report["games"], decisions=report["decisions"],
+    return dict(counts, contrast=contrast, contrast_rate=rate, games=report["games"], decisions=report["decisions"],
                 stage=args.stage, seed=args.seed, sites=sites, close_margin=margin, followup_margin=followup,
                 next_seed=args.seed + args.trials, policies=report["policies"],
                 fingerprint=report["fingerprint"])
@@ -280,6 +308,9 @@ def main():
     cli.add_argument("--stage", choices=STAGES, required=True)
     cli.add_argument("--sites", type=int, default=1, help="maximum interventions sharing an original game")
     cli.add_argument("--close-margin", type=float, help="compare distinct top moves within this logit gap")
+    cli.add_argument("--contrast", choices=CONTRASTS, help="compare reacting, ending a turn or rerolling with its alternative")
+    cli.add_argument("--contrast-rate", type=float, default=1.,
+                     help="probability to test passing, ending or rerolling when the policy did not")
     cli.add_argument("--followup-margin", type=float, help="try an alternative next action on both battle lines")
     cli.add_argument("--output", required=True, type=Path)
     args = cli.parse_args()

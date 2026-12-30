@@ -202,6 +202,30 @@ def targets(rows, data, net, args, current):
     return torch.tensor(labels), changed
 
 
+@torch.no_grad()
+def preferences(rows, data, net, size):
+    """Compare just the two evaluated actions, relative to the incumbent's own odds."""
+    pairs = torch.tensor([(r["original"], r["other"]) for r in rows])
+    gain = torch.tensor([r["treatment"] - r["control"] for r in rows], dtype=torch.float32)
+    if not (gain > 0).any():
+        raise NoImprovement("no alternative beat the incumbent in these trials")
+    margins = []
+    for ids in torch.arange(len(rows)).split(size):
+        logits, _ = net(*batch(data, "cpu", ids))
+        if list(map(greedy_index, logits.tolist())) != pairs[ids, 0].tolist():
+            raise ValueError("preferences require decisions made by the initial policy")
+        margins.append(logits.gather(1, pairs[ids]).diff().flatten())
+    return pairs, torch.cat(margins), gain
+
+
+def preference_loss(logits, targets, ids):
+    pairs, margins, gain = [t[ids].to(logits.device) for t in targets]
+    a, b = logits.log_softmax(-1).gather(1, pairs).unbind(1)
+    # A draw vs a win carries half the weight. Equal outcomes give no
+    # preference, even when the incumbent was confident about its choice.
+    return F.binary_cross_entropy_with_logits(b - a - margins, (gain.sign() + 1) / 2, weight=gain.abs())
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trials", nargs="+", type=Path)
@@ -214,16 +238,26 @@ def main(argv=None):
     p.add_argument("--device", default="cpu", help="optimizer device; effect estimation stays on CPU")
     p.add_argument("--epochs", type=int, default=6)
     p.add_argument("--lr", type=float, default=.001)
-    p.add_argument("--ridge", type=float, default=12)
-    p.add_argument("--caution", type=float, default=1.)
+    p.add_argument("--ridge", type=float, help="regularization for the effect estimator (default 12)")
+    p.add_argument("--caution", type=float, help="uncertainty penalty in standard errors (default 1)")
     p.add_argument("--draft-targets", choices=DRAFT_TARGETS, default="all",
                    help="consider all moves, preserve reroll labels, or compare only played alternatives")
     p.add_argument("--one-step", action="store_true", help="ignore all follow-ups for a matched ablation")
+    p.add_argument("--preference-weight", type=float, help="learn relative action odds directly from paired results")
     p.add_argument("--context", action="store_true", help="condition action effects on the current position")
     args = p.parse_args(argv)
-    if (args.output.exists() or args.epochs <= 0 or not 0 < args.lr < math.inf
-            or not 0 < args.ridge < math.inf or not 0 <= args.caution < math.inf):
+    if args.output.exists() or args.epochs <= 0 or not 0 < args.lr < math.inf:
         p.error("use a new output path and positive training parameters")
+    if args.preference_weight is not None:
+        if not 0 < args.preference_weight < math.inf:
+            p.error("--preference-weight must be finite and positive")
+        if args.evidence or args.context or args.draft_targets != "all" or args.ridge is not None or args.caution is not None:
+            p.error("preference updates cannot use the regression teacher or historical evidence")
+    else:
+        args.ridge = 12 if args.ridge is None else args.ridge
+        args.caution = 1. if args.caution is None else args.caution
+        if not 0 < args.ridge < math.inf or not 0 <= args.caution < math.inf:
+            p.error("use finite positive regularization and a nonnegative caution penalty")
     args.batch_size, args.device = 128, device_for(args.device)
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
@@ -235,13 +269,17 @@ def main(argv=None):
     rows, data, current = pack_trials(args, policy)
     if args.draft_targets != "all" and rows[0]["stage"] != "draft":
         p.error("--draft-targets requires draft trials")
-    labels, changed = targets(rows, data, policy.net, args, current)
-    summary = dict(stage=rows[0]["stage"], trials=current, revised=changed, context=args.context,
-                   seed=args.seed, ridge=args.ridge, caution=args.caution, epochs=args.epochs, lr=args.lr,
+    summary = dict(stage=rows[0]["stage"], trials=current, seed=args.seed, epochs=args.epochs, lr=args.lr,
                    outcome_changes=sum(r["control"] != r["treatment"] for r in rows[:current]))
+    if args.preference_weight is not None:
+        labels = preferences(rows, data, policy.net, args.batch_size)
+        summary.update(preference_weight=args.preference_weight, better=int((labels[2] > 0).sum()))
+    else:
+        labels, changed = targets(rows, data, policy.net, args, current)
+        summary.update(revised=changed, context=args.context, ridge=args.ridge, caution=args.caution)
     summary["roots"] = len({r["seed"] for r in rows[:current]})
     summary["device"] = str(args.device)
-    if summary["stage"] == "draft":
+    if summary["stage"] == "draft" and args.preference_weight is None:
         summary["draft_targets"] = args.draft_targets
     if args.evidence:
         summary["historical"] = len(rows) - current
@@ -263,7 +301,9 @@ def main(argv=None):
             old, value = net(*inputs)
             retain = F.kl_div((old / 2).log_softmax(-1), (scores / 2).softmax(-1), reduction="batchmean")
             logits, _ = net(*batch(data, args.device, ids))
-            if summary["stage"] == "battle":
+            if args.preference_weight is not None:
+                task = args.preference_weight * preference_loss(logits, labels, ids)
+            elif summary["stage"] == "battle":
                 pairs, probability = labels
                 # Normalize over every legal action, assigning probability
                 # mass only to the two choices played through to the end.
