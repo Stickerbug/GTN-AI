@@ -32,7 +32,7 @@ echo "Start $(date -Is) job=$SLURM_JOB_ID queue=$SLURM_JOB_PARTITION"
 echo "Visible devices HIP=${HIP_VISIBLE_DEVICES:-unset} ROCR=${ROCR_VISIBLE_DEVICES:-unset} CUDA=${CUDA_VISIBLE_DEVICES:-unset}"
 sha256sum --quiet -c SHA256SUMS
 if [[ -f gtn-server ]]; then
-    stage=${2:?supply opening, draft, battle or positions}
+    stage=${2:?supply opening, draft, decks, battle or positions}
     seed=${3:?supply the first unused seed}
     count=${4:?supply the number of original games}
     [[ $seed =~ ^[0-9]+$ && $count =~ ^[1-9][0-9]*$ ]]
@@ -42,6 +42,11 @@ if [[ -f gtn-server ]]; then
     case "$stage" in
         opening) fit=(--context --caution .55) ;;
         draft) rollout=(--sites 4); fit=(--draft-targets cards --ridge 96 --caution .75) ;;
+        decks)
+            stage=draft
+            rollout=(--sites 5 --align-draft --record-positions)
+            fit=(--positions "$job/trials.positions.gz" --position-weight .72 --draft-targets budget --ridge 96 --caution .75)
+            outputs+=(trials.positions.gz) ;;
         battle)
             init=battle.pt
             rollout=(--sites 4 --close-margin 2.5 --followup-margin 4)
