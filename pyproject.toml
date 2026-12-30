@@ -11,7 +11,9 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
-training = ["torch>=2.10"]
+training = ["torch>=2.10", "numpy>=1.26"]
+p3-runtime = ["numpy>=1.26", "onnxruntime==1.24.2"]
+p3-export = ["onnx==1.20.1", "onnxruntime==1.24.2"]
 
 [project.scripts]
 gtn-ai-self-play = "gtn_ai.self_play:main"

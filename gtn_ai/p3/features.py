@@ -1,0 +1,163 @@
+"""Policy input only: never read a trajectory label, seat-private engine state or RNG."""
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from math import log1p
+from zlib import crc32
+
+
+FORMAT = "gtn-p3-v1"
+VOCAB = 16384
+
+
+def rules(row):
+    obs = row["observation"]
+    fp = obs["loadout"]["ruleset_fingerprint"]
+    if (not isinstance(fp, str) or not fp or obs["schema_version"] != 3
+            or not row["legal_actions"] or any(a["schema_version"] != 3 for a in row["legal_actions"])):
+        raise ValueError("expected fingerprinted arena schema v3 decisions")
+    return fp
+
+
+@lru_cache(32768)
+def token(key, value=""):
+    # Stable across hosts and Python hash seeds. Never use player names or instance IDs.
+    return crc32(f"{key}:{value}".encode()) % VOCAB
+
+
+def numbers(prefix, obj):
+    for key, x in obj.items():
+        if isinstance(x, (int, float)) and x:
+            yield token(prefix, key), log1p(abs(x)) * (1 if x > 0 else -1)
+
+
+def card_features(card):
+    yield token("card", card.get("def_id")), 1
+    yield token("type", card.get("card_type")), 1
+    yield token("quality", card.get("quality")), 1
+    for flag in card.get("flags") or ():
+        yield token("flag", flag), 1
+    for flag in card.get("disabled_flags") or ():
+        yield token("disabled", flag), 1
+    # Include modified cost, damage, charge and temporary effects from the live projection.
+    yield from numbers("card", {k: v for k, v in card.items() if k not in ("slot", "base_hits")})
+    yield token("hits"), card.get("base_hits", 1)
+
+
+def event_features(event):
+    yield token("opening", event["id"]), 1
+    setup = event.get("setup", {})
+    yield from numbers("setup", setup)
+    if setup.get("payment_state"):
+        yield token("payment", setup["payment_state"]), 1
+    deck = setup.get("deck", {})
+    if deck:
+        yield token("convert", deck.get("into")), 1
+        yield token("mode", deck.get("mode")), 1
+        yield from numbers("deck", deck)
+
+
+def state_features(obs):
+    seat, me = obs["seat"], obs["self"]
+    yield token("phase", obs["phase"]), 1
+    yield token("round"), log1p(obs.get("round", 0))
+    for name in ("first_player", "current_player"):
+        if name in obs:
+            yield token(name, obs[name] == seat), 1
+    for p, event in enumerate(obs.get("opening_events", [])):
+        yield token("opening" if p == seat else "opp.opening", event), 1
+    if me.get("opening_event"):
+        yield from event_features(me["opening_event"])
+    opponent = obs.get("opponent", {})
+    if opponent.get("opening_event"):
+        yield token("opp.opening", opponent["opening_event"]["id"]), 1
+    sub = me.get("sub_choice") or {}
+    if sub:
+        yield token("sub", sub["mode"]), 1
+        if sub.get("product"):
+            yield token("product", sub["product"].get("def_id")), 1
+    for side in ("self", "opponent"):
+        player = obs.get(side, {})
+        yield from numbers(side, {k: v for k, v in player.items() if k != "player_id"})
+        yield from numbers(side + ".status", player.get("statuses", {}))
+        if player.get("max_health") and player.get("health") is not None:
+            yield token(side, "hp_ratio"), player["health"] / player["max_health"]
+        for zone in ("hand", "revealed_hand", "equipment", "deck", "draft_picks", "discard", "exile"):
+            for item in player.get(zone, ()):
+                card = item.get("card", item)
+                count = item.get("count", 1)
+                yield token(f"{side}.{zone}", card.get("def_id")), count
+                if zone in ("hand", "draft_picks"):
+                    yield token(zone, card.get("card_type")), count
+                    for resource in ("cost_e", "cost_m"):
+                        yield token(f"{zone}.{resource}", card.get(resource)), count
+                if zone == "equipment":
+                    yield token(side + ".effect_self", item.get("effect_target") == seat), 1
+                    yield from numbers(side + ".gear", {k: item.get(k) for k in ("uses_this_turn", "armor")})
+    pending = obs.get("pending") or {}
+    yield token("pending", pending.get("choice_type", pending.get("kind"))), 1
+    if pending.get("keep_first"):
+        yield token("keep_first"), 1
+    if pending.get("card"):
+        yield from card_features(pending["card"])
+    for i, step in enumerate(reversed(obs.get("public_history", ()))):
+        actor = "mine" if step["player"] == seat else "theirs"
+        card = step.get("card_def_id", step.get("equipment_def_id", ""))
+        yield token(f"{actor}.{step['kind']}", card), 1 / (1 + i * 0.2)
+
+
+def action_features(obs, action):
+    kind, data = action["kind"], action["payload"]
+    me = obs["self"]
+    yield token("act", kind), 1
+    choice = data.get("choice", {})
+    target = data.get("target_player_id", choice.get("target_player"))
+    if target is not None:
+        yield token("target", "self" if target == obs["seat"] else "opponent"), 1
+    if kind == "resolve_choice":
+        yield token("answer", json.dumps(choice, sort_keys=True)), 1
+    if kind == "select_opening_event":
+        yield from event_features(me["opening_event_options"][data["option_slot"]])
+    if kind == "respond" and data.get("hand_slot") is None:
+        yield token("pass"), 1
+
+    cards = ()
+    if data.get("hand_slot") is not None:
+        cards = [me["hand"][data["hand_slot"]]]
+    elif kind == "use_trigger":
+        cards = [me["equipment"][data["equipment_slot"]]["card"]]
+    elif kind == "draft_pick":
+        cards = [me["draft_options"][data["candidate_slot"]]]
+    elif kind == "select_choice" and "candidate_slots" in data:
+        cards = [obs["pending"]["candidates"][i] for i in data["candidate_slots"]]
+    elif kind == "select_choice":
+        cards = [obs["pending"]["candidates"][data["candidate_slot"]]]
+    elif kind == "mulligan_submit":
+        cards = [me["hand"][i] for i in data["hand_slots"]]
+    elif kind == "submit_event_sub_choice":
+        cards = [me["sub_choice"]["candidates"][i] for i in data["candidate_slots"]]
+    if cards:
+        yield token("count"), len(cards)
+    if cards and kind == "select_choice" and obs["pending"].get("keep_first"):
+        yield token("keep", cards[0].get("def_id")), 1
+    for i, card in enumerate(cards):
+        yield from card_features(card)
+        if kind in ("play_card", "mulligan_submit", "use_trigger"):
+            if target is not None:
+                yield token("target_type", (target == obs["seat"], card.get("card_type"))), 1
+            for k, cost in (("elixir", "cost_e"), ("magic", "cost_m")):
+                available = me.get("first_turn_elixir", me.get(k)) if k == "elixir" else me.get(k)
+                if available is not None and card.get(cost) is not None and available < card[cost]:
+                    yield token("short", k), 1
+            # Static cues, not a simulated outcome. Never query the opponent's hand.
+            if card.get("base_heal") and me.get("health") == me.get("max_health"):
+                yield token("full_hp_heal"), 1
+            enemy_hp = obs.get("opponent", {}).get("health")
+            if enemy_hp and card.get("base_damage", 0) * card.get("base_hits", 1) >= enemy_hp:
+                yield token("damage_reaches_hp"), 1
+        if kind == "draft_pick":
+            copies = sum(c["def_id"] == card["def_id"] for c in me["draft_picks"])
+            yield token("draft.copies"), copies
+        elif kind == "submit_event_sub_choice" and me["sub_choice"]["mode"] == "order":
+            yield token(f"order.{i}", card["def_id"]), 1

@@ -1,0 +1,266 @@
+"""Batched local Rust self-play and paired evaluations, without a server or DB."""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import math
+import os
+import random
+import statistics
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@contextmanager
+def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None):
+    # Do not pass database paths, service configuration, or signing secrets.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
+    env.update(GTN_INSTANCE="dev", TOKIO_WORKER_THREADS="1")
+    if vanilla:
+        env["GTN_VANILLA_MOD"] = str(vanilla.resolve(strict=True))
+    if public_key:
+        env.update(GTN_MOD_PUBLIC_KEY=str(public_key.resolve(strict=True)), GTN_MOD_REQUIRE_SIGNATURE="1")
+    with subprocess.Popen([binary.resolve(strict=True), "--phelren-arena"], cwd=root,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
+        try:
+            hello = proc.stdout.readline()
+            if not hello:
+                raise RuntimeError("Rust arena failed to start. Build gtn-server with --features lab.")
+            info = json.loads(hello)
+            if info["protocol"] != 1:
+                raise ValueError("unknown arena protocol")
+            yield proc, info["loadout"]["ruleset_fingerprint"]
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+
+
+@dataclass
+class Episode:
+    seed: int
+    swapped: int
+    records: list = field(default_factory=list)
+    actions: Counter = field(default_factory=Counter)
+
+    def __post_init__(self):
+        self.rng = [random.Random(f"{self.seed}/{i}") for i in range(2)]
+
+    def side(self, row):
+        return row["seat"] ^ self.swapped
+
+    def record(self, row, policy, index, logp, value, keep):
+        actor = self.side(row)
+        action = row["legal_actions"][index]
+        self.actions[(actor, action["kind"])] += 1
+        if action["kind"] == "mulligan_submit" and action["payload"]["hand_slots"]:
+            self.actions[(actor, "swapped_hands")] += 1
+        if keep:
+            row.update(chosen=index, policy=policy, logp=logp, value=value,
+                       episode=f"{self.seed}-{self.swapped}", seed=self.seed)
+            self.records.append(row)
+        return index
+
+    def finish(self, winner, stream):
+        if stream:
+            for row in self.records:
+                row["outcome"] = 0 if winner < 0 else (1 if winner == row["seat"] else -1)
+                stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+                stream.write("\n")
+        return 0.5 if winner < 0 else float(winner == self.swapped)
+
+
+def random_opening(row, rng, default):
+    """Control: identical battle policy, uniform picks, no rerolls or mulligan."""
+    actions = row["legal_actions"]
+    kind = actions[0]["kind"]
+    if kind in ("select_opening_event", "draft_pick"):
+        candidates = [i for i, a in enumerate(actions) if a["kind"] == kind]
+        return rng.choice(candidates), -math.log(len(candidates))
+    if kind == "mulligan_submit":
+        return next(i for i, a in enumerate(actions) if not a["payload"]["hand_slots"]), 0.
+    if kind == "submit_event_sub_choice":
+        return 0, 0.
+    return default, 0.
+
+
+def choose(logits, rng, sample):
+    if not logits or not all(map(math.isfinite, logits)):
+        raise ValueError("empty or nonfinite logits")
+    best = max(range(len(logits)), key=logits.__getitem__)
+    if not sample:
+        return best, 0.
+    weights = [math.exp(x - logits[best]) for x in logits]
+    i = rng.choices(range(len(weights)), weights=weights)[0]
+    return i, logits[i] - logits[best] - math.log(sum(weights))
+
+
+def report(scores, actions, engines, fingerprint, decisions, elapsed, errors):
+    pairs = [sum(s) / 2 for s in scores.values() if len(s) == 2]
+    result = dict(policies=engines, fingerprint=fingerprint, pairs=len(pairs), games=sum(map(len, scores.values())),
+                  decisions=decisions, decisions_per_second=round(decisions / elapsed, 2),
+                  errors=errors, actions=[dict(a) for a in actions])
+    if pairs:
+        # Cluster by seed: swapped games must not count as independent observations.
+        complete = Counter(x for s in scores.values() if len(s) == 2 for x in s)
+        result.update(wins=complete[1.], losses=complete[0.], draws=complete[.5],
+                      score=sum(pairs) / len(pairs))
+        if len(pairs) >= 2:
+            result["paired_standard_error"] = statistics.stdev(pairs) / math.sqrt(len(pairs))
+    return result
+
+
+def run(args):
+    start = time.monotonic()
+    n = args.games or args.pairs
+    jobs = (Episode(seed, side) for seed in range(args.seed, args.seed + n)
+            for side in ((seed % 2,) if args.games else (0, 1)))
+    size = min(args.batch, n if args.games else n * 2)
+    episodes = [next(jobs) for _ in range(size)]
+    commands = [{"seed": ep.seed} for ep in episodes]
+    counts = [Counter(), Counter()]
+    scores = defaultdict(list)
+    decisions = 0
+    errors = []
+    names = [args.policy_a, args.policy_b]
+    samples = [args.sample_a, args.sample_b]
+    shared_opening = getattr(args, "shared_opening", False)
+    if shared_opening and (any(samples) or args.games or args.output):
+        raise ValueError("shared opening is only for greedy paired evaluation")
+    models, legacy = {}, {}
+    with ExitStack() as stack:
+        workers = []
+        for _ in range(min(args.workers, size)):
+            proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key))
+            if workers and fp != fingerprint:
+                raise ValueError("inconsistent game versions")
+            fingerprint = fp
+            workers.append(proc)
+        for name, sample in zip(names, samples):
+            if name.startswith(("v24:", "v24-random:")):
+                if sample:
+                    raise ValueError("V24 can only be used as a fixed opponent")
+                from .legacy import LegacyBattle
+                path = name.split(":", 1)[1]
+                if path not in legacy:
+                    legacy[path] = LegacyBattle(path)
+            elif name in ("baseline", "random-draft"):
+                if sample:
+                    raise ValueError("sample requires a neural policy")
+            elif name not in models:
+                from .model import load_policy
+                model = load_policy(name, device=args.device)
+                if model.fingerprint != fingerprint:
+                    raise ValueError(f"{name}: model and arena rules differ")
+                models[name] = model
+        def identity(name, sample):
+            if name in models:
+                return ("" if sample else "greedy:") + models[name].digest
+            kind, _, path = name.partition(":")
+            return f"{kind}:{legacy[path].digest}" if path else kind
+
+        identities = [identity(name, sample) for name, sample in zip(names, samples)]
+        stream = None
+        if args.output:
+            stream = stack.enter_context(gzip.open(args.output, "xt", encoding="utf-8", compresslevel=2))
+        while any(ep is not None for ep in episodes):
+            for w, proc in enumerate(workers):
+                proc.stdin.write(json.dumps(commands[w::len(workers)]).encode() + b"\n")
+                proc.stdin.flush()
+            batch = [None] * size
+            for w, proc in enumerate(workers):
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError(f"arena worker {w} stopped")
+                batch[w::len(workers)] = json.loads(line)
+            commands = [None] * size
+            predict = defaultdict(list)
+            for i, row in enumerate(batch):
+                ep = episodes[i]
+                if ep is None:
+                    continue
+                if "error" in row or "winner" in row:
+                    if "error" in row:
+                        errors.append(dict(seed=ep.seed, side=ep.swapped, error=row["error"]))
+                    else:
+                        scores[ep.seed].append(ep.finish(row["winner"], stream))
+                        for (side, action), count in ep.actions.items():
+                            counts[side][action] += count
+                    episodes[i] = next(jobs, None)
+                    if episodes[i]:
+                        commands[i] = {"seed": episodes[i].seed}
+                    continue
+                decisions += 1
+                side = ep.side(row)
+                name = names[side]
+                default = row.pop("baseline")
+                if shared_opening and row["observation"]["round"] == 0:
+                    commands[i] = ep.record(row, "baseline", default, 0., 0., False)
+                elif name in models:
+                    predict[name].append(i)
+                else:
+                    pick, logp = default, 0.
+                    if name.startswith(("v24:", "v24-random:")) and row["observation"]["round"] > 0:
+                        # Extended selections use the same safe fallback as the game.
+                        if not any("candidate_slots" in a["payload"] for a in row["legal_actions"]):
+                            pick = legacy[name.split(":", 1)[1]].pick(row)
+                    elif name == "random-draft" or name.startswith("v24-random:"):
+                        pick, logp = random_opening(row, ep.rng[side], default)
+                    commands[i] = ep.record(row, identities[side], pick, logp, 0., stream is not None)
+            for name, slots in predict.items():
+                predictions = models[name].predict([batch[i] for i in slots])
+                for i, (logits, value) in zip(slots, predictions, strict=True):
+                    ep, row = episodes[i], batch[i]
+                    side = ep.side(row)
+                    if len(logits) != len(row["legal_actions"]) or not math.isfinite(value):
+                        raise ValueError("invalid model output")
+                    index, logp = choose(logits, ep.rng[side], samples[side])
+                    commands[i] = ep.record(row, identities[side], index, logp, value, stream is not None)
+    result = report(scores, counts, identities, fingerprint, decisions, time.monotonic() - start, errors)
+    result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--game", type=Path, required=True, help="Rust checkout root")
+    parser.add_argument("--engine", type=Path, help="gtn-server built with --features lab")
+    parser.add_argument("--vanilla", type=Path, help="exact training pack, defaults to checkout")
+    parser.add_argument("--public-key", type=Path, help="require pack signatures using this public key")
+    for side in ("a", "b"):
+        parser.add_argument("--policy-" + side, default="baseline",
+                            help="baseline, random-draft, v24:ONNX, v24-random:ONNX or P3 .pt")
+        parser.add_argument("--sample-" + side, action="store_true", help="sample PPO actions")
+    parser.add_argument("--shared-opening", action="store_true",
+                        help="evaluate only battle play, both sides draft and mulligan with baseline")
+    count = parser.add_mutually_exclusive_group()
+    count.add_argument("--pairs", type=int, default=10, help="paired games per seed with seats swapped")
+    count.add_argument("--games", type=int, help="single games, distinct seeds for training")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--output", type=Path, help="new .jsonl.gz, omit to evaluate only")
+    args = parser.parse_args()
+    n = args.games if args.games is not None else args.pairs
+    if not (0 <= args.seed and 1 <= n and args.seed + n <= 2**64
+            and 1 <= args.batch <= 256 and 1 <= args.workers <= 64):
+        parser.error("invalid seed, pairs, batch size or worker count")
+    args.engine = args.engine or args.game / "target/release/gtn-server"
+    result = run(args)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result["errors"]:
+        sys.exit("Inconclusive: unfinished episodes excluded. Check errors before training.")
+
+
+if __name__ == "__main__":
+    main()

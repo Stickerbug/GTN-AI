@@ -1,0 +1,54 @@
+# Phelren 3
+
+`Garden-of-Thorn` 和 `GTN-AI` 两个仓库都使用 `phelren-3` 分支。目标为游戏服的原版普通 1v1，保留旧 Python 工程供查阅。新训练不用旧 Python 规则，也不依赖 V24 的训练源码或线上对局。
+
+## 规则边界
+
+1. 游戏仓库的 Rust `Draft`、`Game` 负责给出本席位看得到的状态、可选动作和实际结算。选事件、刷新、选牌、事件子选、换牌、战斗都用同一接口。确定性动作在 Rust 内执行。批量模拟跳过人工等待和倒计时。
+2. 实战与离线共用公开历史、连续空过约束和初始策略。手牌在真正提交后才进入历史。预选中若有可执行方案则不向模型提供无代价的撤销，防止重复选择。手动玩家仍能取消。大规模多选只覆盖有界子集，指定牌序用循环排列，界面自定义交互仍允许规则默认操作。并未穷举一切可能操作。
+3. 每条数据保留一次决策所在的整局、席位和策略身份。训练特征只从可见投影和菜单提取。随机种子、动作标注、终局结果及策略身份只供分组、监督和审计。模型将同一局面的候选动作一起打分，价值头估计本方的终局结果。推理端只接受规则和卡包指纹匹配的模型。
+4. 驱动器只记录完整对局。任一步失败或达到 2048 步上限都会报告种子，退出码非零。丢弃本批，定位后重跑。策略表现只在未用于训练的种子上做换座比较。不要把模仿一致率当胜率。
+
+## 本地生成与训练
+
+在 GTN-AI 根目录运行。使用 Python 3.10+ 和含 CPU PyTorch、NumPy 的环境。示例用 Bash，构建时按实际目录设置 GAME 和 BIN。正式候选要显式指定与目标服匹配的签名原版包及其验签公钥。省略这两个参数可测试本地默认卡包，产物指纹可能不同。
+
+```bash
+set -e
+GAME=../Garden-of-Thorn
+(cd "$GAME" && cargo build --release --locked -p gtn-server --features lab)
+BIN="$GAME/target/release/gtn-server"
+A=(--game "$GAME" --engine "$BIN" --workers 2 --batch 32)
+# A+=(--vanilla "/pack/Vanilla Cards.gtnmod" --public-key /pack/public.pem)
+mkdir -p runs
+python -m gtn_ai.p3.arena "${A[@]}" --pairs 100 --seed 72001 --policy-b random-draft
+python -m gtn_ai.p3.arena "${A[@]}" --games 800 --seed 101 --output runs/open.jsonl.gz
+python -m gtn_ai.p3.train runs/open.jsonl.gz --cache runs/open --output runs/seed.pt --epochs 5
+python -m gtn_ai.p3.probe --cache runs/open --device cpu
+```
+
+`baseline` 根据可见的费用、牌组、负担和效果选牌，换牌时参考首回合预计能量。训练集以此为初始示范。目标是先给学习一个起点。每 2048 个决策分片一次，训练与验证按完整种子隔离，包含两种座次。缓存可用 `--prepare-only` 单独生成，再省略输入文件重复训练。每批使用全新的路径，不覆盖旧候选。
+
+`random-draft` 均匀随机选择事件、牌，不刷新，不换牌，子选择使用首项。可以选用 `v24:/path/model.onnx` 和 `v24-random:/path/model.onnx` 做第二组对照，需要对应权重和外部数据。这两项仅在战斗中调用旧模型，扩展多选均由 Rust 初始策略处理。适用于隔离开局的影响，无法完全复刻老服务的超时与子选择。搭配 `--pairs` 和 `--shared-opening` 时，双方都用同一套初始策略开局，由各自的模型接管战斗。为防止把混合策略当作单模型样本，该模式只输出评估统计。
+
+## 持续改进
+
+```bash
+python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --dir runs/league \
+  --rounds 2 --seed 100001 --games 512 --pairs 100 --anchor baseline
+```
+
+每轮用当前模型采样，一半对自己，一半对固定对手。PPO 只接受当前采样模型的数据，重算采样动作的概率和价值，排除对手与贪心动作。开局至战斗统一按最终胜负回传，平局记零。候选先挑战上一版，再与上一版分别对同一个固定对手换座评估。每组至少 100 对，挑战得分需达到 52%，按种子配对的均值减 1.96 倍标准误须超过 50%，且对固定对手不能比旧模型低 2 个百分点以上。该门槛用于初筛，仍需独立复测。结果只写入本地，每轮 `result.json` 中有后续种子起点。跨任务自行错开种子，未晋级保留原模型。
+
+## 离线训练与导出
+
+```bash
+python -m gtn_ai.p3.bundle --cache runs/open --output runs/offline.zip
+python -m gtn_ai.p3.arena "${A[@]}" --games 8 --seed 64001 --output runs/check.jsonl.gz
+python -m gtn_ai.p3.export runs/seed.pt --verify runs/check.jsonl.gz --output runs/seed.onnx
+python -m gtn_ai.inference_server --policy "p3-onnx:runs/seed.onnx" --host 127.0.0.1
+```
+
+离线包内含最小训练代码、缓存、校验表和说明。制作 PPO 包时同时提供 `--init` 和对应采样缓存。设备使用配套 PyTorch，先验证算子、数值一致性和完整训练耗时。探针的单批驻卡吞吐不等于整套数据生成与训练吞吐。此工程不会连接超算或提交作业。
+
+导出使用本地 PyTorch 和 `p3-export` 依赖，在独立菜单上比对分数、价值与动作后写入 ONNX。推理只需 `p3-runtime`。健康接口返回 `pregame`、模型标识及规则指纹。游戏服仍需显式切换，任意训练或评估命令都不会部署。

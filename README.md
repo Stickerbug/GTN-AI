@@ -1,5 +1,9 @@
 # GTN-AI
 
+当前 Rust 版 1v1 的训练、换座评估和离线导出见 [Phelren 3](docs/PHELREN_3.md)。
+
+## 旧版 Python 引擎
+
 荆棘花园正式 1v1 的独立 AI 训练工程。它直接调用 `Python联机版` 的生产
 `GameEngine`，但不会修改或启动游戏服务器。
 

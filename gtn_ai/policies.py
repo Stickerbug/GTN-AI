@@ -146,6 +146,10 @@ class HeuristicPolicy:
 def policy_from_name(name: str, *, seed: int = 0, exploration: float | None = None) -> Policy:
     raw_name = str(name or "heuristic").strip()
     normalized = raw_name.lower()
+    if normalized.startswith("p3-onnx:"):
+        from .p3.runtime import OnnxPolicy
+
+        return OnnxPolicy(raw_name.split(":", 1)[1])
     for prefix, device in (
         ("safe-structured-cpu:", "cpu"),
         ("safe-structured:", "auto"),
