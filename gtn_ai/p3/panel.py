@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
 import statistics
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -73,6 +74,35 @@ def compare(matches):
                 family_intervals=intervals, opponents=details, seeds=len(overall))
 
 
+def _group(item, actors):
+    ids = item if actors else [item]
+    if (not isinstance(ids, list) or len(ids) != (2 if actors else 1)
+            or any(type(x) is not int or x < 0 for x in ids)):
+        raise ValueError("use local nonnegative indices with one consistent grouping format")
+    return tuple(ids)
+
+
+def balance(drafts, groups, minimum, seed):
+    """Allocate more deals to rare players, keeping all their original decks equally likely."""
+    if minimum < 1:
+        raise ValueError("expected a positive number of pairs per player")
+    entries = {}
+    for draft, item in zip(drafts, groups, strict=True):
+        key = _group(item, True)
+        if (not isinstance(draft, dict) or not {"cards", "event"} <= draft.keys()
+                or draft.keys() - {"cards", "event", "edit"}):
+            raise ValueError("expected one opposing draft per line")
+        if key in entries:
+            raise ValueError("input must have one original deck per game and player, without redeals")
+        entries[key] = draft
+    counts = Counter(owner for _, owner in entries)
+    if len(counts) < 2:
+        raise ValueError("need at least two different players")
+    order = [key for key in entries for _ in range(1 + (minimum - 1) // counts[key[1]])]
+    random.Random(seed).shuffle(order)
+    return [(entries[key], key) for key in order]
+
+
 def controlled(old, new, groups):
     """Compare controlled deals separately. Repeated draws share one original game.
 
@@ -91,11 +121,7 @@ def controlled(old, new, groups):
         raise ValueError("player weighting requires a fixed opposing lineup")
     games = defaultdict(list)
     for item, a, b in zip(groups, before, after, strict=True):
-        ids = item if actors else [item]
-        if (not isinstance(ids, list) or len(ids) != (2 if actors else 1)
-                or any(type(x) is not int or x < 0 for x in ids)):
-            raise ValueError("use local nonnegative indices with one consistent grouping format")
-        games[tuple(ids)].append((a, b))
+        games[_group(item, actors)].append((a, b))
 
     # Average redeals first, so a heavily sampled lineup gains no extra weight.
     rows = []
@@ -110,7 +136,7 @@ def controlled(old, new, groups):
         final = sum(scale[k[by]] * b for k, _, b in rows)
         delta = final - base
         # Report sensitivity to each source of dependence separately.
-        intervals = {}
+        intervals, leave_out = {}, []
         for i, axis in enumerate(("game", "player") if actors else ("game",)):
             influence = Counter()
             for key, a, b in rows:
@@ -120,7 +146,16 @@ def controlled(old, new, groups):
                 raise ValueError("need at least two distinct groups")
             correction = math.sqrt(n / (n - 1))
             intervals[axis] = _interval(delta, {k: v * correction for k, v in influence.items()})
-        return dict(groups=len(counts), before=base, after=final, change=delta, intervals=intervals)
+            if i == by:
+                # Each group has equal weight, even when its number of recorded decks differs.
+                leave_out = [delta - n * v / (n - 1) for v in influence.values()]
+        draws = Counter()
+        for key, scores in games.items():
+            draws[key[by]] += len(scores)
+        return dict(groups=len(counts), before=base, after=final, change=delta, intervals=intervals,
+                    leave_one_out=[min(leave_out), max(leave_out)],
+                    sources_per_group=[min(counts.values()), max(counts.values())],
+                    pairs_per_group=[min(draws.values()), max(draws.values())])
 
     result = dict(pairs=pairs, by_game=report(0))
     if actors:
@@ -135,7 +170,26 @@ def main():
                       metavar=("FAMILY", "BEFORE", "AFTER"), help="arena JSON reports with --by-seed")
     mode.add_argument("--lineups", nargs=3, type=Path, metavar=("BEFORE", "AFTER", "GROUPS"),
                       help="controlled arena reports, plus one anonymous group per seed in JSONL")
+    mode.add_argument("--balance", nargs=3, type=Path, metavar=("DRAFTS", "GROUPS", "OUT"),
+                      help="allocate redeals from original opposing decks and anonymous [game, player] pairs")
+    parser.add_argument("--min-pairs", type=int, help="minimum paired redeals per player for --balance")
+    parser.add_argument("--seed", type=int, help="shuffle seed for --balance")
     args = parser.parse_args()
+    if args.balance:
+        if args.min_pairs is None or args.seed is None:
+            parser.error("--balance needs --min-pairs and --seed")
+        drafts, groups, folder = args.balance
+        with drafts.open() as d, groups.open() as g:
+            plan = balance(map(json.loads, d), map(json.loads, g), args.min_pairs, args.seed)
+        folder.mkdir(mode=0o700)
+        with (folder / "opponents.jsonl").open("x") as d, (folder / "groups.jsonl").open("x") as g:
+            for draft, group in plan:
+                print(json.dumps(draft, separators=(",", ":")), file=d)
+                print(json.dumps(group), file=g)
+        print(json.dumps(dict(pairs=len(plan), players=len({key[1] for _, key in plan}))))
+        return
+    if args.min_pairs is not None or args.seed is not None:
+        parser.error("--min-pairs and --seed require --balance")
     if args.lineups:
         before, after, path = args.lineups
         with path.open() as groups:
