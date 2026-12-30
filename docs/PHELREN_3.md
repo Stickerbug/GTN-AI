@@ -89,6 +89,8 @@ python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --candidate runs/draft
 
 给 `trials --stage draft` 加上 `--align-draft`，可让同一局的两条路线按座位、选牌轮次和重抽机会配对随机抽样。这样改选一次重抽时，对手后续抽到的牌和先手判定较少受到随机序列错位的影响。每张牌的资格、权重和重抽消耗仍由游戏处理。只在离线组牌采样时启用。模拟器不支持时会报错。正式对局和换座评估继续使用游戏默认的随机序列。
 
+也可以给 `trials` 指定 `--proposer runs/alternative.pt`，在另一个同规则全视野模型有不同意见时，比较这两个选择。仅在 A 决策时征求建议。两条路线做出这个选择之后都继续使用原策略。不能同时指定 `--contrast` 或 `--close-margin`。
+
 想知道是否值得消耗一次机会时，在 `trials` 用 `--contrast` 指定比较对象。战斗的 `response` 比较反制与放弃反制，`end_turn` 比较出牌或触发装备与结束回合。组牌的 `draft_reroll` 比较拿牌与重抽。原动作已是放弃、结束或重抽时，另一条路线选择模型打分最高的其余合法动作。否则用 `--contrast-rate` 控制抽查比例，默认全采。这个比例只影响取样，不影响正常对局。不能和 `--close-margin` 同用。
 
 在 `trials` 或 `iterate` 中设置 `--sites 3`，可在一局组牌或战斗中抽取最多三个位置。离线引擎在原局保存局面，打完后分别回到各个位置尝试另一种选择。每条分支从原局出发，前一个位置的改选不会带到后一个位置。后续选择也不会重复成为原局的抽样点。默认一个位置，支持多个位置的引擎会声明上限，目前每局最多八个。
@@ -108,6 +110,19 @@ python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast end_turn --c
 python -m gtn_ai.p3.improve runs/{response,tempo}.jsonl.gz --init runs/battle.pt --cache runs/open \
   --preference-weight 3 --epochs 3 --lr .0006 --seed 1104001 --output runs/challenger.pt
 ```
+
+组牌时还可以记录双方换牌前的实际牌组和手牌。训练器按种子分成五组，轮流用另外四组估计卡牌、费用曲线和开局事件的配合。比较同一选择之后两副最终牌组的得分，默认取 72% 的估计差值和 28% 的实战差值。后续选牌和起手信息只用于训练标签。预测时依然只读当前菜单和可见局面。
+
+```bash
+python -m gtn_ai.p3.trials "${A[@]}" --stage draft --trials 1536 --seed 810001 \
+  --policy-a 'runs/draft.pt|runs/battle.pt' --policy-b 'runs/draft.pt|runs/battle.pt' \
+  --sites 6 --align-draft --record-positions --output runs/picks.jsonl.gz
+python -m gtn_ai.p3.improve runs/picks.jsonl.gz --positions runs/picks.positions.gz \
+  --init runs/draft.pt --cache runs/open --output runs/candidate.pt \
+  --draft-targets cards --ridge 96 --caution .75
+```
+
+`--positions` 需包含每一份组牌对照对应的发牌记录。可额外传入只含原局的独立发牌记录来估计牌组胜率。种子不能重复，同一个原局及其所有分支必须保存在同一个文件内。
 
 训练组牌时可用 `--draft-targets cards` 保留原策略对是否刷新的判断，训练它在决定拿牌时挑更好的牌。刷新消耗全局次数，不同候选池、剩余轮数下的价值并不相同。此选项只限制训练标签，推理仍由同一网络选择，实际刷新次数可能小幅变化。`--draft-targets tested` 只允许改成在该局面实际打完对照的另一项，包含刷新。此时采样的原选项必须与初始策略一致，较早版本的样本放到 `--evidence`。`--draft-targets budget` 会一起训练拿牌和刷新，用剩余次数、还需选几张、当前候选和已选牌类型估计本次刷新的价值。只给实际有刷新按钮的菜单增加训练特征，推理开销不变。默认 `all` 会在整个菜单估计各选项。可在 `improve` 或包含 `draft` 的 `iterate` 中选择。
 

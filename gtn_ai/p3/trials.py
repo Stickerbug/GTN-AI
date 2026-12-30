@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .arena import Episode, run
 from .features import SCORE_TOLERANCE, action_features, greedy_index, opponent_view
-from .positions import snapshot
+from .positions import lineup, snapshot
 
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
 CONTRASTS = {"response": "battle", "end_turn": "battle", "draft_reroll": "draft"}
@@ -30,13 +30,14 @@ def stage(row):
             "mulligan_submit": "mulligan"}.get(kind, "edit")
 
 
+def move_key(row, index):
+    return sorted(action_features(row["observation"], row["legal_actions"][index]))
+
+
 def challenger(row, logits, chosen, margin):
     """Find the runner-up among moves distinguishable by the policy."""
     if logits is None:
         raise ValueError("close decisions require a neural policy in seat A")
-
-    def features(j):
-        return sorted(action_features(row["observation"], row["legal_actions"][j]))
 
     # Ignore identical copies in different slots, with the same tie-breaking
     # tolerance as the exported policy. Only encode the contenders.
@@ -45,10 +46,10 @@ def challenger(row, logits, chosen, margin):
     remaining[chosen] = -math.inf
     if max(remaining) < cutoff:
         return None
-    original = features(chosen)
+    original = move_key(row, chosen)
     while max(remaining) >= cutoff:
         i = greedy_index(remaining)
-        if features(i) != original:
+        if move_key(row, i) != original:
             return i
         remaining[i] = -math.inf
     return None
@@ -58,11 +59,12 @@ class Trial(Episode):
     """A pair uses the same seed, same seats and same policies, unlike a match evaluation."""
 
     def __init__(self, seed, phase, emit, margin=None, followup=None, sites=1, contrast=None, rate=1.,
-                 positions=None):
+                 positions=None, proposer=None):
         super().__init__(seed, seed % 2)
         self.phase, self.emit, self.margin = phase, emit, margin
         self.contrast, self.rate = contrast, rate
         self.positions = positions
+        self.proposer = proposer
         self.timeline, self.starts = [], []
         self.probe = random.Random(f"intervention/{phase}/{seed}")
         self.skip = self.draft_points = None
@@ -95,6 +97,14 @@ class Trial(Episode):
         return greedy_index(scores)
 
     def alternative(self, row, index, logits):
+        if self.proposer is not None:
+            # Only score potential roots. Replays and the opposing seat
+            # always keep their original policy and information boundary.
+            scores, _ = self.proposer.predict([row])[0]
+            suggestion = greedy_index(scores)
+            if suggestion == index or move_key(row, suggestion) == move_key(row, index):
+                return None
+            return suggestion
         if self.contrast:
             return self.contrast_action(row["legal_actions"], index, logits)
         # Choose positions without looking at any later menus or outcomes.
@@ -166,18 +176,27 @@ class Trial(Episode):
                                              original=index, other=alt))
                     self.next_choice = self.followup is not None
                     save = True
-        if self.positions is not None and self.side(row) == 0 and row["observation"]["round"]:
-            if save:
-                self.starts.append(len(self.timeline))
-            self.timeline.append(snapshot(row["observation"]))
+        if self.positions is not None and self.side(row) == 0:
+            if self.phase == "draft":
+                if stage(row) == "mulligan":
+                    self.timeline.append(lineup(row["observation"]))
+            elif row["observation"]["round"]:
+                if save:
+                    self.starts.append(len(self.timeline))
+                self.timeline.append(snapshot(row["observation"]))
         action = super().record(row, policy, index, logp, value, False)
         return {"save": action, "point": len(self.samples) - 1} if save else action
 
     def finish(self, winner, stream):
         score = super().finish(winner, stream)
         if self.positions is not None:
-            starts = self.starts if self.point is None else []
-            line = (self.seed, self.point, score, starts, self.timeline)
+            if self.phase == "draft":
+                if len(self.timeline) != 1:
+                    raise ValueError("expected one opening hand per draft continuation")
+                line = (self.seed, self.point, score, self.timeline[0])
+            else:
+                starts = self.starts if self.point is None else []
+                line = (self.seed, self.point, score, starts, self.timeline)
             self.positions.write(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n")
             self.timeline.clear()
         if not self.samples:
@@ -264,7 +283,7 @@ def collect(args):
         # only if every process finished with the requested policies and rules.
         with archive.open("xb") as out:
             for part, report in zip(partitions, reports, strict=True):
-                if (any(report[k] != merged[k] for k in ("policies", "fingerprint"))
+                if (any(report.get(k) != merged.get(k) for k in ("policies", "fingerprint", "proposer"))
                         or report["seed"] != part.seed or report["next_seed"] != part.seed + part.trials):
                     raise ValueError("inconsistent trial shards")
                 for k in ("sampled_games", "compared", "changed_result", "followups",
@@ -297,9 +316,18 @@ def _collect(args):
         raise ValueError("contrast requires the matching stage and no close margin")
     if not 0 <= rate <= 1 or (rate != 1 and not contrast):
         raise ValueError("contrast rate requires a contrast and a probability in [0,1]")
+    proposer = None
+    if getattr(args, "proposer", None):
+        if margin is not None or contrast:
+            raise ValueError("use only one way to propose alternatives")
+        from .model import load_policy
+
+        proposer = load_policy(args.proposer)
+        if proposer.opponent_view != "full":
+            raise ValueError("a proposed move requires a full-view policy")
     recorded = getattr(args, "record_positions", False)
-    if recorded and (args.stage != "battle" or followup is not None):
-        raise ValueError("position targets require battle trials without follow-ups")
+    if recorded and (args.stage not in ("battle", "draft") or followup is not None):
+        raise ValueError("position targets require draft or battle trials without follow-ups")
     sites = getattr(args, "sites", 1)
     if sites < 1 or (sites > 1 and args.stage not in ("draft", "battle")):
         raise ValueError("multiple checkpoints require a draft or battle stage")
@@ -325,7 +353,7 @@ def _collect(args):
         trace = (gzip.open(positions_path(archive), "xt", encoding="utf-8", compresslevel=1)
                  if recorded else nullcontext())
         with gzip.open(archive, "xt", encoding="utf-8", compresslevel=2) as out, trace as positions:
-            jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate, positions)
+            jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate, positions, proposer)
                     for seed in range(args.seed, args.seed + args.trials))
             report = run(cfg, jobs=jobs)
         if report["errors"] or report["games"] != args.trials + counts["compared"] + counts["followups"]:
@@ -335,6 +363,8 @@ def _collect(args):
         counts["record_positions"] = True
     if getattr(args, "align_draft", False):
         counts["align_draft"] = True
+    if proposer is not None:
+        counts["proposer"] = proposer.digest
     return dict(counts, contrast=contrast, contrast_rate=rate, games=report["games"], decisions=report["decisions"],
                 stage=args.stage, seed=args.seed, sites=sites, close_margin=margin, followup_margin=followup,
                 next_seed=args.seed + args.trials, policies=report["policies"],
@@ -358,9 +388,11 @@ def main():
                      help="probability to test passing, ending or rerolling when the policy did not")
     cli.add_argument("--followup-margin", type=float, help="try an alternative next action on both battle lines")
     cli.add_argument("--record-positions", action="store_true",
-                     help="save paired battle continuations alongside the trials as .positions.gz")
+                     help="save final deals or battle continuations as .positions.gz")
     cli.add_argument("--align-draft", action="store_true",
                      help="pair the random draws by seat and offer in draft trials only")
+    cli.add_argument("--proposer", type=Path,
+                     help="compare decisions where another stage checkpoint prefers a different move")
     cli.add_argument("--output", required=True, type=Path)
     args = cli.parse_args()
     if args.trials < 1 or not 0 <= args.seed <= 2**64 - args.trials:

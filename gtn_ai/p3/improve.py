@@ -14,6 +14,7 @@ import torch
 from torch.nn import functional as F
 
 from .arena import decode_batch
+from .decks import profile
 from .features import FORMAT, VOCAB, greedy_index, opponent_view, rules
 from .model import _ranges, batch, device_for, digest_of, encode, load_policy
 from .positions import snapshot
@@ -94,6 +95,7 @@ def reroll_features(player):
 def pack_trials(args, policy):
     # Keep only labels once the encoder has consumed each complete position.
     rows, current = [], 0
+    profiles = {}
     # Keep only nonzeros until the number of different pools/cards is known.
     columns, slots, keys, values = {}, [], [], []
     start = 0
@@ -102,10 +104,15 @@ def pack_trials(args, policy):
         nonlocal start
         for row in read_trials(paths, policy, rows, one_step=args.one_step):
             rows.append({k: row[k] for k in ("stage", "seed", "original", "other", "control", "treatment")})
-            if args.positions:
-                if row["stage"] != "battle":
-                    raise ValueError("position targets require battle trials")
+            if args.positions and row["stage"] == "battle":
                 rows[-1]["snapshot"] = snapshot(row["observation"])
+            elif args.positions and row["stage"] == "draft":
+                obs = row["observation"]
+                rows[-1]["openings"] = tuple(obs[k]["opening_event"]["id"] for k in ("self", "opponent"))
+                player = obs["self"]
+                for card in player["draft_picks"] + player["draft_options"]:
+                    if card["def_id"] not in profiles:
+                        profiles[card["def_id"]] = profile(card)
             if args.draft_targets == "budget" and row["stage"] == "draft":
                 for i, action in enumerate(row["legal_actions"]):
                     if action["kind"] == "draft_reroll":
@@ -129,6 +136,8 @@ def pack_trials(args, policy):
             yield from consume(args.evidence)
 
     data = encode(menus())
+    if profiles:
+        data["draft_profiles"] = profiles
     if slots:
         budget = torch.zeros(start, len(columns))
         budget.index_put_((torch.tensor(slots), torch.tensor(keys)), torch.tensor(values), accumulate=True)
@@ -136,7 +145,7 @@ def pack_trials(args, policy):
     return rows, data, current
 
 
-def fit(rows, data, ridge, extra):
+def fit(rows, data, ridge, extra, gain=None):
     # Reuse the exact encoded action features. Each menu starts with a
     # state bag, followed by the action bags in the server's original order.
     menus = data["menus"].long()
@@ -175,7 +184,7 @@ def fit(rows, data, ridge, extra):
     if "budget" in data:
         x = torch.cat((x, data["budget"]), dim=1)
     features = x[pairs[:, 1]] - x[pairs[:, 0]]
-    outcome = torch.tensor([row["treatment"] - row["control"] for row in rows])
+    outcome = gain if gain is not None else torch.tensor([row["treatment"] - row["control"] for row in rows])
     # A linear response model for *changes* in game score. It runs only in training.
     gram = features.T @ features
     gram.diagonal().add_(ridge)
@@ -186,7 +195,7 @@ def fit(rows, data, ridge, extra):
 
 
 @torch.no_grad()
-def targets(rows, data, net, args, current):
+def targets(rows, data, net, args, current, gain=None):
     # Optional interaction terms use the incumbent's frozen representation
     # of this actual position, including opponent hand and deck information.
     reference, extra = [], []
@@ -199,7 +208,7 @@ def targets(rows, data, net, args, current):
             reference.extend(map(greedy_index, scores.tolist()))
         if args.context:
             extra.append(x[valid].tanh())
-    x, offsets, differences, coef, cov = fit(rows, data, args.ridge, extra)
+    x, offsets, differences, coef, cov = fit(rows, data, args.ridge, extra, gain)
     if rows[0]["stage"] == "battle":
         # Focused trials compare near ties. Extrapolating to the whole menu
         # can label untested actions (e.g. healing the opponent) as optimal.
@@ -290,20 +299,14 @@ def main(argv=None):
     p.add_argument("--one-step", action="store_true", help="ignore all follow-ups for a matched ablation")
     p.add_argument("--preference-weight", type=float, help="learn relative action odds directly from paired results")
     p.add_argument("--positions", nargs="+", type=Path,
-                   help="successor traces generated alongside paired battle trials")
-    p.add_argument("--position-weight", type=float, help="blend held-out position estimates into preferences (default .65)")
+                   help="matching deal or battle traces generated with --record-positions")
+    p.add_argument("--position-weight", type=float, help="forecast weight (draft .72, battle .65)")
     p.add_argument("--context", action="store_true", help="condition action effects on the current position")
     args = p.parse_args(argv)
     if args.output.exists() or args.epochs <= 0 or not 0 < args.lr < math.inf:
         p.error("use a new output path and positive training parameters")
-    if args.positions:
-        if args.preference_weight is None or len(args.positions) != len(args.trials):
-            p.error("position targets require --preference-weight and one positions file per trials file")
-        args.position_weight = .65 if args.position_weight is None else args.position_weight
-        if not 0 < args.position_weight <= 1:
-            p.error("--position-weight must be in (0, 1]")
-    elif args.position_weight is not None:
-        p.error("--position-weight requires --positions")
+    if args.position_weight is not None and (not args.positions or not 0 < args.position_weight <= 1):
+        p.error("--position-weight requires --positions and a weight in (0, 1]")
     if args.preference_weight is not None:
         if not 0 < args.preference_weight < math.inf:
             p.error("--preference-weight must be finite and positive")
@@ -327,17 +330,28 @@ def main(argv=None):
         p.error("--draft-targets requires draft trials")
     summary = dict(stage=rows[0]["stage"], trials=current, seed=args.seed, epochs=args.epochs, lr=args.lr,
                    outcome_changes=sum(r["control"] != r["treatment"] for r in rows[:current]))
-    if args.preference_weight is not None:
-        gain = None
-        if args.positions:
+    gain = None
+    if args.positions:
+        if rows[0]["stage"] == "battle":
+            if args.preference_weight is None or len(args.positions) != len(args.trials):
+                p.error("battle estimates require --preference-weight and one positions file per trials file")
             from .value import gains
 
-            gain = gains(args.positions, rows, args.position_weight, args.device)
-            summary["position_weight"] = args.position_weight
+            weight = args.position_weight or .65
+            gain = gains(args.positions, rows, weight, args.device)
+        elif rows[0]["stage"] == "draft":
+            from .decks import gains
+
+            weight = args.position_weight or .72
+            gain = gains(args.positions, rows, data.pop("draft_profiles"), weight)
+        else:
+            p.error("position targets require draft or battle trials")
+        summary["position_weight"] = weight
+    if args.preference_weight is not None:
         labels = preferences(rows, data, policy.net, args.batch_size, gain)
         summary.update(preference_weight=args.preference_weight, better=int((labels[2] > 0).sum()))
     else:
-        labels, changed = targets(rows, data, policy.net, args, current)
+        labels, changed = targets(rows, data, policy.net, args, current, gain)
         summary.update(revised=changed, context=args.context, ridge=args.ridge, caution=args.caution)
     summary["roots"] = len({r["seed"] for r in rows[:current]})
     summary["device"] = str(args.device)

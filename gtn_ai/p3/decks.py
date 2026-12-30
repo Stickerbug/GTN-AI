@@ -1,0 +1,123 @@
+"""Cross-fitted deck scores for draft interventions. Never used during a match."""
+from __future__ import annotations
+
+import gzip
+from array import array
+from collections import Counter, defaultdict
+
+import torch
+
+from .arena import decode_batch
+
+
+def profile(card):
+    """Shared axes for interactions. Cards retain their identity as well."""
+    energy, magic = card.get("cost_e") or 0, card.get("cost_m") or 0
+    damage = (card.get("base_damage") or 0) * max(1, card.get("base_hits", 1))
+    kind = card.get("card_type")
+    return (energy / 4 - .5, magic / 3, energy <= 1, energy >= 4, card.get("base_heal", 0) / 12,
+            damage / 16, kind == "thorn" and magic > 0, kind == "root" and magic > 0, magic > 0)
+
+
+def features(deal, profiles, source):
+    seat, first, opening, opposing, mine, theirs = deal
+    x = Counter({"bias": 1., "seat": .5 - seat, "first": first - .5, ("source", source): 1.})
+    # Center the cost curve, recovery and damage around a typical small duel
+    # deck before forming quadratic terms. These are scales, not target quotas.
+    center = (-1., 1., 4., 4., 1., 4., 1., 1., 3.)
+
+    def side(sign, event, cards):
+        hand, pile = cards
+        x["event", event] += sign
+        counts = Counter(hand + pile)
+        stats = [0.] * len(center)
+        for key, n in counts.items():
+            x["card", key] += sign * n
+            if n > 1:
+                x["extra", key] += sign * .45 * (n - 1)
+            for i, v in enumerate(profiles.get(key, ())):
+                stats[i] += n * v
+        for key, n in Counter(hand).items():
+            x["hand", key] += sign * n * .7
+        # Own pile is unordered. Only the opponent's projected queue is ordered.
+        if sign < 0:
+            for j, key in enumerate(pile[:3]):
+                x["draw", key] -= .3 / (j + 1)
+        for i, mean in enumerate(center):
+            z = stats[i] = stats[i] - mean
+            x["stat", i] += sign * z * .3
+            x["curve", i] += sign * z * z * .12
+            x["opening", event, i] += sign * z * .45
+        for key, n in counts.items():
+            for i, z in enumerate(stats):
+                x["context", key, i] += sign * z * n * .13
+        for key, n in counts.items():
+            x["synergy", key, event] += sign * n * .35
+
+    side(1, opening, mine)
+    side(-1, opposing, theirs)
+    return x
+
+
+def pack(paths, rows, profiles):
+    """Join by seed and site, including the effect of every subsequent pick."""
+    groups = defaultdict(list)
+    for i, row in enumerate(rows):
+        groups[row["seed"]].append(i)
+    columns, starts = {}, {}
+    pairs = [None] * len(rows)
+    row_ids, col_ids, values = array("i"), array("i"), array("f")
+    labels, folds = array("f"), array("i")
+    for source, path in enumerate(paths):
+        with gzip.open(path, "rb") as stream:
+            for seed, point, outcome, deal in map(decode_batch, stream):
+                if outcome not in (0., .5, 1.) or deal[0] != seed % 2 or deal[1] not in (0, 1):
+                    raise ValueError("invalid draft outcome or seat")
+                idx = len(labels)
+                if point is None:
+                    if seed in starts:
+                        raise ValueError("duplicate pregame seed")
+                    starts[seed] = (source, idx)
+                else:
+                    if not 0 <= point < len(groups[seed]) or seed not in starts:
+                        raise ValueError("unexpected draft replay")
+                    file, base = starts[seed]
+                    i = groups[seed][point]
+                    row = rows[i]
+                    if (source != file or pairs[i] is not None or labels[base] + .5 != row["control"]
+                            or outcome != row["treatment"] or tuple(deal[2:4]) != row["openings"]):
+                        raise ValueError("draft replay does not match original trial")
+                    pairs[i] = (base, idx)
+                if groups[seed] and tuple(deal[2:4]) != rows[groups[seed][0]]["openings"]:
+                    raise ValueError("opening events changed during the draft")
+                for k, v in features(deal, profiles, source).items():
+                    if v:
+                        row_ids.append(idx)
+                        col_ids.append(columns.setdefault(k, len(columns)))
+                        values.append(v)
+                labels.append(outcome - .5)
+                folds.append(seed % 5)
+    if any(p is None for p in pairs) or len(set(folds)) < 2:
+        raise ValueError("missing interventions or insufficient independent seeds")
+    x = torch.zeros(len(labels), len(columns))
+    indices = tuple(torch.frombuffer(a, dtype=torch.int32) for a in (row_ids, col_ids))
+    x[indices] = torch.frombuffer(values, dtype=torch.float32)
+    return (x, torch.frombuffer(labels, dtype=torch.float32), torch.frombuffer(folds, dtype=torch.int32),
+            torch.tensor(pairs))
+
+
+def gains(paths, rows, profiles, weight):
+    x, y, folds, pairs = pack(paths, rows, profiles)
+    predicted = torch.zeros_like(y)
+    for fold in range(5):
+        test = folds == fold
+        if test.any():
+            train = x[~test]
+            gram = train.T @ train
+            gram.diagonal().add_(72)
+            coef = torch.linalg.solve(gram, train.T @ y[~test])
+            predicted[test] = x[test] @ coef
+    # Each target combines the actual score and a held-out forecast. Both
+    # continuations and every other decision for their seed share the fold.
+    result = torch.lerp(y[pairs] + .5, predicted.clamp(-.5, .5)[pairs] + .5, weight)
+    return result[:, 1] - result[:, 0]
