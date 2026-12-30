@@ -11,8 +11,9 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
-from .features import FORMAT, action_features, greedy_index, opponent_view, rules
-from .model import batch, digest_of, encode, load_policy
+from .arena import decode_batch
+from .features import FORMAT, VOCAB, greedy_index, opponent_view, rules
+from .model import _ranges, batch, digest_of, encode, load_policy
 from .train import batches, save_epoch
 from .trials import stage
 
@@ -34,8 +35,8 @@ def read_trials(paths, policy, previous=(), *, one_step=False):
             raise ValueError("incompatible trial or mixed stages")
 
     for path in paths:
-        with gzip.open(path, "rt", encoding="utf-8") as stream:
-            for row in map(json.loads, stream):
+        with gzip.open(path, "rb") as stream:
+            for row in map(decode_batch, stream):
                 focus = focus or row["stage"]
                 if row["seed"] in seen:
                     raise ValueError("duplicate trial seed")
@@ -59,29 +60,65 @@ def read_trials(paths, policy, previous=(), *, one_step=False):
                     yield from children.values()
 
 
-def fit(rows, ridge, extra):
-    # Each observation contributes one within-position difference, including
-    # ties. Shared traits shrink noisy estimates for rarely offered cards.
-    columns = {}
-    positions, keys, values, offsets = [], [], [], [0]
-    for row in rows:
-        for j, action in enumerate(row["legal_actions"]):
-            for key, val in action_features(row["observation"], action):
-                if val:
-                    positions.append(offsets[-1] + j)
-                    keys.append(columns.setdefault(key, len(columns)))
-                    values.append(val)
-        offsets.append(offsets[-1] + len(row["legal_actions"]))
-    x = torch.zeros(offsets[-1], len(columns))
-    x.index_put_((torch.tensor(positions), torch.tensor(keys)), torch.tensor(values, dtype=x.dtype),
-                 accumulate=True)
+def pack_trials(args, policy):
+    # Keep only labels once the encoder has consumed each complete position.
+    rows, current = [], 0
+
+    def consume(paths):
+        for row in read_trials(paths, policy, rows, one_step=args.one_step):
+            rows.append({k: row[k] for k in ("stage", "seed", "original", "other", "control", "treatment")})
+            yield row
+
+    def menus():
+        nonlocal current
+        yield from consume(args.trials)
+        current = len(rows)
+        if not current:
+            raise NoImprovement("no matched decisions")
+        if args.evidence:
+            yield from consume(args.evidence)
+
+    data = encode(menus())
+    return rows, data, current
+
+
+def fit(rows, data, ridge, extra):
+    # Reuse the exact encoded action features. Each menu starts with a
+    # state bag, followed by the action bags in the server's original order.
+    menus = data["menus"].long()
+    actions = torch.ones(len(data["offsets"]) - 1, dtype=torch.bool)
+    actions[menus[:-1]] = False
+    offsets = menus - torch.arange(len(menus))
+    bounds, flat = _ranges(data["offsets"], actions.nonzero().flatten())
+    positions = torch.repeat_interleave(torch.arange(len(bounds) - 1), bounds.diff())
+    nonzero = data["weights"][flat] != 0
+    positions, flat = positions[nonzero], flat[nonzero]
+    keys, values = data["ids"][flat].long(), data["weights"][flat]
+    # Stable first-seen column order preserves existing training runs.
+    first = torch.full((VOCAB,), len(keys))
+    first.scatter_reduce_(0, keys, torch.arange(len(keys)), reduce="amin")
+    columns = first.argsort()[:(first < len(keys)).sum()]
+    first[columns] = torch.arange(len(columns))
+    pairs = offsets[:-1, None] + torch.tensor([(r["original"], r["other"]) for r in rows])
+    n = int(offsets[-1])
+    keep = slice(None)
+    if rows[0]["stage"] == "battle":
+        # The battle objective only assigns credit to the two moves tried.
+        # Avoid materializing a dense matrix for all their legal alternatives.
+        keep = pairs.flatten()
+        selected = torch.full((n,), -1)
+        selected[keep] = torch.arange(len(keep))
+        positions = selected[positions]
+        mask = positions >= 0
+        positions, keys, values = positions[mask], keys[mask], values[mask]
+        n = len(keep)
+        pairs = torch.arange(n).view(-1, 2)
+    x = torch.zeros(n, len(columns))
+    x.index_put_((positions, first[keys]), values, accumulate=True)
     x.clamp_(-1, 1)
     if extra:
-        x = torch.cat((x, torch.cat(extra)), dim=1)
-
-    def index(key):
-        return [offset + row[key] for offset, row in zip(offsets, rows)]
-    features = x[index("other")] - x[index("original")]
+        x = torch.cat((x, torch.cat(extra)[keep]), dim=1)
+    features = x[pairs[:, 1]] - x[pairs[:, 0]]
     outcome = torch.tensor([row["treatment"] - row["control"] for row in rows])
     # A linear response model for *changes* in game score. It runs only in training.
     gram = features.T @ features
@@ -106,8 +143,8 @@ def targets(rows, data, net, args, current):
             reference.extend(map(greedy_index, scores.tolist()))
         if args.context:
             extra.append(x[valid].tanh())
-    x, offsets, differences, coef, cov = fit(rows, args.ridge, extra)
-    if stage(rows[0]) == "battle":
+    x, offsets, differences, coef, cov = fit(rows, data, args.ridge, extra)
+    if rows[0]["stage"] == "battle":
         # Focused trials compare near ties. Extrapolating to the whole menu
         # can label untested actions (e.g. healing the opponent) as optimal.
         pairs = torch.tensor([(r["original"], r["other"]) for r in rows[:current]])
@@ -165,15 +202,9 @@ def main(argv=None):
     if (info["fingerprint"] != policy.fingerprint or info.get("opponent_view") != "full"
             or policy.opponent_view != "full"):
         p.error("expected a full-view policy and matching rehearsal data")
-    rows = list(read_trials(args.trials, policy, one_step=args.one_step))
-    current = len(rows)
-    if not current:
-        raise NoImprovement("no matched decisions")
-    if args.evidence:
-        rows.extend(read_trials(args.evidence, policy, rows, one_step=args.one_step))
-    data = encode(rows)
+    rows, data, current = pack_trials(args, policy)
     labels, changed = targets(rows, data, policy.net, args, current)
-    summary = dict(stage=stage(rows[0]), trials=current, revised=changed, context=args.context,
+    summary = dict(stage=rows[0]["stage"], trials=current, revised=changed, context=args.context,
                    seed=args.seed, ridge=args.ridge, caution=args.caution, epochs=args.epochs, lr=args.lr,
                    outcome_changes=sum(r["control"] != r["treatment"] for r in rows[:current]))
     summary["roots"] = len({r["seed"] for r in rows[:current]})
