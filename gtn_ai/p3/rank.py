@@ -4,13 +4,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from itertools import groupby
 from pathlib import Path
 
 import torch
 from torch import nn
 
 from . import tactics
-from .features import FORMAT, SCORE_TOLERANCE
+from .features import FORMAT, SCORE_TOLERANCE, move_key
 from .positions import snapshot
 
 
@@ -163,23 +164,34 @@ class Ranker(nn.Module):
         return logits
 
 
-def examples(paths, policy, positions):
+def examples(paths, policy, positions, *, refine=False):
     from .improve import read_trials
 
-    ids, rows, moves, states, choices = {}, [], [], [], []
-    for r in read_trials(paths, policy, one_step=True):
-        if r["stage"] != "battle":
-            raise ValueError("expected paired battle choices")
-        menu = tactics.Menu(r["observation"])
-        (a, left), (b, right) = (menu.features(r["legal_actions"][r[k]]) for k in ("original", "other"))
-        moves.append([y - x for x, y in zip(a, b, strict=True)])
-        states.append(menu.context)
-        choices.append([ids.setdefault(k, len(ids)) for k in (left, right)])
-        rows.append({k: r[k] for k in ("seed", "control", "treatment")})
-        if positions:
-            rows[-1]["snapshot"] = snapshot(r["observation"])
-    if not rows:
-        raise ValueError("no paired decisions")
+    ids = dict(policy.ranker.labels) if refine else {}
+    rows, moves, states, choices = [], [], [], []
+    for i, path in enumerate(paths):
+        for r in read_trials([path], policy, rows, one_step=True):
+            if r["stage"] != "battle":
+                raise ValueError("expected paired battle choices")
+            row = {k: r[k] for k in ("stage", "seed", "control", "treatment")}
+            row["source"] = i
+            if positions:
+                row["snapshot"] = snapshot(r["observation"])
+            rows.append(row)
+            x, y = r["original"], r["other"]
+            pair = r["legal_actions"][x], r["legal_actions"][y]
+            # Keep the complete game for the value teacher. Refit active moves
+            # only, leaving response-specific supervision to the guard trainer.
+            if refine and (any(a["kind"] == "respond" for a in pair) or move_key(r, x) == move_key(r, y)):
+                continue
+            row["used"] = True
+            menu = tactics.Menu(r["observation"])
+            (a, left), (b, right) = map(menu.features, pair)
+            moves.append([v - u for u, v in zip(a, b, strict=True)])
+            states.append(menu.context)
+            choices.append([ids.setdefault(k, len(ids)) for k in (left, right)])
+    if not choices:
+        raise ValueError("no eligible paired decisions")
     x = torch.tensor(moves, dtype=torch.float32).clamp_(-3, 3)
     state = torch.tensor(states, dtype=torch.float32).clamp_(-3, 3)
     cross = (state[:, :, None] * x[:, None, :tactics.MOVE]).flatten(1)
@@ -187,15 +199,29 @@ def examples(paths, policy, positions):
     return rows, list(ids), torch.cat((x, (hot[:, 1] - hot[:, 0]).float(), cross), 1)
 
 
-def fit(rows, matrix, paths, weight, ridge, device):
+def fit(rows, matrix, paths, weight, ridge, device, *, prior=None, strength=None):
     if paths:
         from .value import gains
-        score = gains(paths, rows, weight, device)
+        if prior is None:
+            score = gains(paths, rows, weight, device)
+        else:
+            # Each rollout source can have a different policy and opponent.
+            # Fit its own cross-fitted teacher, bounding peak memory as well.
+            score = torch.cat([gains([paths[i]], list(group), weight, device)
+                               for i, group in groupby(rows, key=lambda r: r["source"])])
     else:
         score = torch.tensor([r["treatment"] - r["control"] for r in rows])
+    if prior is not None:
+        score = score[torch.tensor([r.get("used", False) for r in rows])]
+        # Existing label IDs are a prefix. New kinds start with zero bias.
+        size = matrix.shape[1] - prior.scale.numel() - prior.cross.numel()
+        ids = nn.functional.pad(prior.identity[:-1], (0, size - len(prior.labels)))
+        warm = torch.cat((prior.scale, ids, prior.cross.flatten()))
+        score = score - strength * (matrix @ warm)
     gram = matrix.T @ matrix
     gram.diagonal().add_(ridge)
-    return torch.linalg.solve(gram, matrix.T @ score)
+    delta = torch.linalg.solve(gram, matrix.T @ score)
+    return delta if prior is None else warm * strength + delta
 
 
 def main(argv=None):
@@ -210,29 +236,45 @@ def main(argv=None):
     p.add_argument("--device", default="cpu")
     p.add_argument("--position-weight", type=float, default=.65)
     p.add_argument("--ridge", type=float, default=120.)
-    p.add_argument("--margin", type=float, default=3.2, help="maximum policy logit gap")
-    p.add_argument("--threshold", type=float, default=.01, help="minimum predicted score gain")
-    p.add_argument("--wide-margin", type=float, default=0., help="consider other actions within this logit gap")
-    p.add_argument("--gap-penalty", type=float, default=0., help="required extra gain per logit of distance")
+    p.add_argument("--prior-weight", type=float,
+                   help="refit active choices around this fraction of an existing tactical comparison")
+    p.add_argument("--margin", type=float, help="maximum policy logit gap")
+    p.add_argument("--threshold", type=float, help="minimum predicted score gain")
+    p.add_argument("--wide-margin", type=float, help="consider other actions within this logit gap")
+    p.add_argument("--gap-penalty", type=float, help="required extra gain per logit of distance")
     a = p.parse_args(argv)
     if a.output.exists() or not 0 < a.ridge < math.inf or not 0 < a.position_weight <= 1:
         p.error("use a new output path, positive ridge and a weight in (0,1]")
+    refine = a.prior_weight is not None
+    if refine and not 0 <= a.prior_weight <= 1:
+        p.error("--prior-weight must be in [0,1]")
+    policy = load_policy(a.init, trainable=not refine)
+    if refine and policy.ranker is None:
+        p.error("--prior-weight requires a trained tactical comparison")
+    defaults = dict(margin=3.2, threshold=.01, wide_margin=0., gap_penalty=0.)
+    for k, value in defaults.items():
+        if getattr(a, k) is None:
+            setattr(a, k, getattr(policy.ranker, k, value))
     if not 0 < a.margin < math.inf or not 0 <= a.threshold < 1:
         p.error("use a positive margin and a threshold in [0,1)")
     if a.positions and len(a.positions) != len(a.trials):
         p.error("supply one position trace per trial file")
-    policy = load_policy(a.init, trainable=True)
     if policy.opponent_view != "full":
         p.error("this comparison requires a full-view battle policy")
-    rows, labels, x = examples(a.trials, policy, a.positions)
-    coefficients = fit(rows, x, a.positions, a.position_weight, a.ridge, device_for(a.device))
+    rows, labels, x = examples(a.trials, policy, a.positions, refine=refine)
+    coefficients = fit(rows, x, a.positions, a.position_weight, a.ridge, device_for(a.device),
+                       prior=policy.ranker, strength=a.prior_weight)
     spec = dict(labels=labels, coefficients=coefficients, margin=a.margin, threshold=a.threshold)
     if a.wide_margin or a.gap_penalty:
         spec.update(wide_margin=a.wide_margin, gap_penalty=a.gap_penalty)
+    if refine and "response" in policy.tactics:
+        spec["response"] = policy.tactics["response"]
     Ranker(spec)
     weights = policy.net.state_dict()
     summary = dict(trials=len(rows), seeds=len({r["seed"] for r in rows}), coefficients=len(coefficients),
                    ridge=a.ridge, position_weight=a.position_weight if a.positions else 0, device=a.device)
+    if refine:
+        summary.update(prior_weight=a.prior_weight, active_pairs=len(x))
     a.output.parent.mkdir(parents=True, exist_ok=True)
     save_epoch(a.output, dict(weights=weights, digest=digest_of(weights, spec), parent=policy.digest,
                               format=FORMAT, fingerprint=policy.fingerprint, epoch=1, objective="tactics",

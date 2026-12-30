@@ -242,6 +242,17 @@ python -m gtn_ai.p3.export runs/ranked.pt --opening runs/draft.pt \
 
 这个模型使用完整视野。训练时带上原始战斗网络作为 `--init`，之后用 `runs/draft.pt|runs/ranked.pt` 进行换座复测。再次拟合时仍从原始网络开始，把新的对照加入训练集。已带比较器的权重不能直接拿去微调基础网络。导出的单个 ONNX 包含两个阶段及比较参数，推理端需要使用支持这些输入的新版代码，仍无需安装 PyTorch。
 
+有现成的战斗比较器时，可用新对局修正它的估值。不同陪练的对照和轨迹按相同顺序分别传入。下面的示例将上代估计的 65% 作为起点，学习实际收益与起点的差值。每批轨迹单独按原局交叉拟合，避免跨策略混用后续局面。没有轨迹时直接按终局得分差训练。
+
+```bash
+python -m gtn_ai.p3.rank runs/self.jsonl.gz runs/rival.jsonl.gz \
+  --positions runs/self.positions.gz runs/rival.positions.gz \
+  --init runs/ranked.pt --prior-weight .65 --ridge 480 --threshold .012 \
+  --output runs/refined.pt
+```
+
+续训只比较不同的主动选择，跳过反制窗口和重复牌槽。原有反制参数会保留，动作标签按原顺序扩展。比较范围和门槛默认沿用训练起点，可单独覆盖。新旧权重在训练时合并，推理仍执行一个比较器。
+
 ### 反制还是留牌
 
 ```bash
