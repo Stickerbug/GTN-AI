@@ -22,6 +22,11 @@ def _series(record):
     return scores
 
 
+def _interval(mean, influence):
+    radius = 1.96 * math.sqrt(sum(v * v for v in influence.values()))
+    return [mean - radius, mean + radius]
+
+
 def compare(matches):
     """Each entry is (family, incumbent report, challenger report).
 
@@ -32,7 +37,7 @@ def compare(matches):
     if not sizes:
         raise ValueError("empty opposition")
     participants, opponents = set(), set()
-    influence = Counter()
+    influence = {family: Counter() for family in sizes}
     groups = Counter()
     details = []
     for family, old, new in matches:
@@ -54,14 +59,18 @@ def compare(matches):
                             interval=[avg - 1.96 * se, avg + 1.96 * se],
                             regression=avg + 1.96 * se < -.02))
         groups[family] += avg / sizes[family]
-        scale = 1 / (len(sizes) * sizes[family] * math.sqrt(n * (n - 1)))
+        scale = 1 / (sizes[family] * math.sqrt(n * (n - 1)))
         # Same seed across policies or opponents is one independent unit.
         for seed, x in enumerate(delta, old["seed"]):
-            influence[seed] += (x - avg) * scale
+            influence[family][seed] += (x - avg) * scale
+    overall = Counter()
+    for values in influence.values():
+        for seed, x in values.items():
+            overall[seed] += x / len(groups)
     avg = statistics.fmean(groups.values())
-    radius = 1.96 * math.sqrt(sum(v * v for v in influence.values()))
-    return dict(change=avg, interval=[avg - radius, avg + radius], by_family=dict(groups),
-                opponents=details, seeds=len(influence))
+    intervals = {k: _interval(v, influence[k]) for k, v in groups.items()}
+    return dict(change=avg, interval=_interval(avg, overall), by_family=dict(groups),
+                family_intervals=intervals, opponents=details, seeds=len(overall))
 
 
 def main():

@@ -260,9 +260,9 @@ def main():
         passed = False
         if "skipped" not in result:
             passed, _, _ = screen("", held, a.pairs)
-        # For an explicitly supplied candidate also investigate style matchups
-        # when it loses to the incumbent. Never promote on that evidence alone.
-        inspect = panel and a.candidate and "skipped" not in result
+        # An incumbent can be a bad proxy for the intended field. Keep this
+        # evaluation independent of head-to-head screening when requested.
+        inspect = panel and bool(a.candidate or a.field_opponent) and "skipped" not in result
         if a.retest_pairs and (passed or inspect):
             held += 2 * a.pairs
             confirmed, control, anchor = screen("retest-", held, a.retest_pairs)
@@ -279,7 +279,12 @@ def main():
                         result.update({tag: new["score"], tag + "_control": old["score"]})
                         matches.append((family, old, new))
                 report = result["panel"] = compare(matches)
-                passed = passed and report["change"] >= -.02 and report["interval"][1] >= 0
+                intervals = report["family_intervals"]
+                # A gain against history must not hide a clear field loss.
+                field_ok = "field" not in intervals or intervals["field"][1] >= 0
+                passed = passed and field_ok and report["change"] >= -.02 and report["interval"][1] >= 0
+                if not passed:
+                    result["gains_to_review"] = [group for group, (low, _) in intervals.items() if low > 0]
         if passed:
             history.append(best)
             best = candidate.resolve()
