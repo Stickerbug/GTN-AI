@@ -59,7 +59,20 @@ def features(deal, profiles, source):
     return x
 
 
-def pack(paths, rows, profiles):
+def isolated(deal, profiles, source):
+    # Remove the opposing deck and first move. Replace a lucky or unlucky
+    # opening hand with the expected count of each card in a random hand.
+    seat, _, opening, opposing, (hand, pile), _ = deal
+    cards = hand + pile
+    average = (seat, .5, opening, opposing, ([], cards), ([], []))
+    x = features(average, profiles, source)
+    fraction = len(hand) / max(1, len(cards))
+    for key, count in Counter(cards).items():
+        x["hand", key] = .7 * count * fraction
+    return x
+
+
+def pack(paths, rows, profiles, isolate):
     """Join by seed and site, including the effect of every subsequent pick."""
     groups = defaultdict(list)
     for i, row in enumerate(rows):
@@ -68,6 +81,7 @@ def pack(paths, rows, profiles):
     pairs = [None] * len(rows)
     row_ids, col_ids, values = array("i"), array("i"), array("f")
     labels, folds = array("f"), array("i")
+    encoders = (features, isolated) if isolate else (features,)
     for source, path in enumerate(paths):
         with gzip.open(path, "rb") as stream:
             for seed, point, outcome, deal in map(decode_batch, stream):
@@ -90,25 +104,29 @@ def pack(paths, rows, profiles):
                     pairs[i] = (base, idx)
                 if groups[seed] and tuple(deal[2:4]) != rows[groups[seed][0]]["openings"]:
                     raise ValueError("opening events changed during the draft")
-                for k, v in features(deal, profiles, source).items():
-                    if v:
-                        row_ids.append(idx)
-                        col_ids.append(columns.setdefault(k, len(columns)))
-                        values.append(v)
+                for offset, encoder in enumerate(encoders):
+                    for k, v in encoder(deal, profiles, source).items():
+                        if v:
+                            row_ids.append(idx * len(encoders) + offset)
+                            col_ids.append(columns.setdefault(k, len(columns)))
+                            values.append(v)
                 labels.append(outcome - .5)
                 folds.append(seed % 5)
     if any(p is None for p in pairs) or len(set(folds)) < 2:
         raise ValueError("missing interventions or insufficient independent seeds")
-    x = torch.zeros(len(labels), len(columns))
+    x = torch.zeros(len(labels) * len(encoders), len(columns))
     indices = tuple(torch.frombuffer(a, dtype=torch.int32) for a in (row_ids, col_ids))
     x[indices] = torch.frombuffer(values, dtype=torch.float32)
-    return (x, torch.frombuffer(labels, dtype=torch.float32), torch.frombuffer(folds, dtype=torch.int32),
+    return (x.view(len(labels), len(encoders), -1), torch.frombuffer(labels, dtype=torch.float32), torch.frombuffer(folds, dtype=torch.int32),
             torch.tensor(pairs))
 
 
-def gains(paths, rows, profiles, weight):
-    x, y, folds, pairs = pack(paths, rows, profiles)
+def gains(paths, rows, profiles, weight, isolate=False):
+    tables, y, folds, pairs = pack(paths, rows, profiles, isolate)
+    x = tables[:, 0]
     predicted = torch.zeros_like(y)
+    if isolate:
+        own = torch.zeros_like(y)
     for fold in range(5):
         test = folds == fold
         if test.any():
@@ -117,7 +135,20 @@ def gains(paths, rows, profiles, weight):
             gram.diagonal().add_(72)
             coef = torch.linalg.solve(gram, train.T @ y[~test])
             predicted[test] = x[test] @ coef
+            if isolate:
+                own[test] = tables[:, 1][test] @ coef
     # Each target combines the actual score and a held-out forecast. Both
     # continuations and every other decision for their seed share the fold.
-    result = torch.lerp(y[pairs] + .5, predicted.clamp(-.5, .5)[pairs] + .5, weight)
+    observed = y[pairs] + .5
+    if isolate:
+        # A control variate: discount only the difference in extraneous
+        # fortune inside each pair, keeping the actual game score as evidence.
+        def center(v):
+            return v - v.mean(1, keepdim=True)
+
+        observed -= center(predicted[pairs] - own[pairs])
+        forecast = .5 + center(own[pairs])
+    else:
+        forecast = predicted.clamp(-.5, .5)[pairs] + .5
+    result = torch.lerp(observed, forecast, weight)
     return result[:, 1] - result[:, 0]

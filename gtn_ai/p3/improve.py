@@ -301,6 +301,8 @@ def main(argv=None):
     p.add_argument("--positions", nargs="+", type=Path,
                    help="matching deal or battle traces generated with --record-positions")
     p.add_argument("--position-weight", type=float, help="forecast weight (draft .72, battle .65)")
+    p.add_argument("--isolate-deck", action="store_true",
+                   help="discount variation in opponents, first player and random opening hands")
     p.add_argument("--context", action="store_true", help="condition action effects on the current position")
     args = p.parse_args(argv)
     if args.output.exists() or args.epochs <= 0 or not 0 < args.lr < math.inf:
@@ -328,6 +330,8 @@ def main(argv=None):
     rows, data, current = pack_trials(args, policy)
     if args.draft_targets != "all" and rows[0]["stage"] != "draft":
         p.error("--draft-targets requires draft trials")
+    if args.isolate_deck and (not args.positions or rows[0]["stage"] != "draft"):
+        p.error("--isolate-deck requires draft trials with --positions")
     summary = dict(stage=rows[0]["stage"], trials=current, seed=args.seed, epochs=args.epochs, lr=args.lr,
                    outcome_changes=sum(r["control"] != r["treatment"] for r in rows[:current]))
     gain = None
@@ -343,7 +347,9 @@ def main(argv=None):
             from .decks import gains
 
             weight = args.position_weight or .72
-            gain = gains(args.positions, rows, data.pop("draft_profiles"), weight)
+            gain = gains(args.positions, rows, data.pop("draft_profiles"), weight, args.isolate_deck)
+            if args.isolate_deck:
+                summary["isolate_deck"] = True
         else:
             p.error("position targets require draft or battle trials")
         summary["position_weight"] = weight
