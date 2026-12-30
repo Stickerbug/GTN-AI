@@ -333,6 +333,8 @@ def _collect(args):
         publish(archive, args)
     if recorded:
         counts["record_positions"] = True
+    if getattr(args, "align_draft", False):
+        counts["align_draft"] = True
     return dict(counts, contrast=contrast, contrast_rate=rate, games=report["games"], decisions=report["decisions"],
                 stage=args.stage, seed=args.seed, sites=sites, close_margin=margin, followup_margin=followup,
                 next_seed=args.seed + args.trials, policies=report["policies"],
@@ -357,6 +359,8 @@ def main():
     cli.add_argument("--followup-margin", type=float, help="try an alternative next action on both battle lines")
     cli.add_argument("--record-positions", action="store_true",
                      help="save paired battle continuations alongside the trials as .positions.gz")
+    cli.add_argument("--align-draft", action="store_true",
+                     help="pair the random draws by seat and offer in draft trials only")
     cli.add_argument("--output", required=True, type=Path)
     args = cli.parse_args()
     if args.trials < 1 or not 0 <= args.seed <= 2**64 - args.trials:

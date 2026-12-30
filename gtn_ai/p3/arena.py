@@ -26,7 +26,7 @@ except ImportError:
 
 @contextmanager
 def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
-           *, require_full=False, checkpoint=False, phase_views=False):
+           *, require_full=False, checkpoint=False, phase_views=False, align_draft=False):
     # Do not pass database paths, service configuration, or signing secrets.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
     env.update(GTN_INSTANCE="dev", TOKIO_WORKER_THREADS="1")
@@ -47,6 +47,8 @@ def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Pa
                 raise ValueError("this engine lacks the Phelren opponent view")
             if phase_views and not info.get("opening_view"):
                 raise ValueError("this lab engine lacks separate round-zero views")
+            if align_draft and not info.get("align_draft"):
+                raise ValueError("this lab engine lacks paired draft streams")
             if checkpoint and (not info.get("checkpoint") or checkpoint > info.get("max_checkpoints", 1)):
                 raise ValueError(f"lab engine must support {int(checkpoint)} checkpoint(s) per game")
             yield proc, info["loadout"]["ruleset_fingerprint"]
@@ -146,6 +148,9 @@ def report(scores, actions, engines, fingerprint, decisions, elapsed, errors):
 def run(args, *, jobs=None):
     start = time.monotonic()
     n = args.games or args.pairs
+    align = getattr(args, "align_draft", False)
+    if align and (jobs is None or getattr(args, "stage", None) != "draft" or args.view != "a"):
+        raise ValueError("aligned draws are for single-seat draft trials only")
     if jobs is None:
         jobs = (Episode(seed, side) for seed in range(args.seed, args.seed + n)
                 for side in ((seed % 2,) if args.games else (0, 1)))
@@ -158,7 +163,13 @@ def run(args, *, jobs=None):
         raise ValueError("a separate opening view is only for paired greedy policy evaluation")
     if args.output and view == "both":
         raise ValueError("two privileged seats are for matched evaluation only")
-    commands = [ep.start(view, opening) for ep in episodes]
+    def begin(ep):
+        command = ep.start(view, opening)
+        if align:
+            command["align_draft"] = True
+        return command
+
+    commands = [begin(ep) for ep in episodes]
     record = [args.output is not None, args.output is not None and view != "a"]
     counts = [Counter(), Counter()]
     scores = defaultdict(list)
@@ -175,7 +186,7 @@ def run(args, *, jobs=None):
         for _ in range(min(args.workers, size)):
             proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key,
                                                   require_full=view != "none", phase_views=opening is not None,
-                                                  checkpoint=getattr(args, "checkpoint", False)))
+                                                  checkpoint=getattr(args, "checkpoint", False), align_draft=align))
             if workers and fp != fingerprint:
                 raise ValueError("inconsistent game versions")
             fingerprint = fp
@@ -253,7 +264,7 @@ def run(args, *, jobs=None):
                             continue
                     episodes[i] = next(jobs, None)
                     if episodes[i]:
-                        commands[i] = episodes[i].start(view, opening)
+                        commands[i] = begin(episodes[i])
                     continue
                 decisions += 1
                 side = ep.side(row)
