@@ -17,7 +17,9 @@ from .features import SCORE_TOLERANCE, greedy_index, move_key, opponent_view
 from .positions import lineup, snapshot
 
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
-CONTRASTS = {"response": "battle", "end_turn": "battle", "draft_reroll": "draft"}
+MULTI_SITE = ("opening", "draft", "battle")
+CONTRASTS = {"response": "battle", "end_turn": "battle", "draft_reroll": "draft",
+             "reroll_opening_event": "opening"}
 DRAFT_TARGETS = ("all", "cards", "tested", "budget")
 
 
@@ -325,8 +327,8 @@ def _collect(args):
     if recorded and (args.stage not in ("battle", "draft") or followup is not None):
         raise ValueError("position targets require draft or battle trials without follow-ups")
     sites = getattr(args, "sites", 1)
-    if sites < 1 or (sites > 1 and args.stage not in ("draft", "battle")):
-        raise ValueError("multiple checkpoints require a draft or battle stage")
+    if sites < 1 or (sites > 1 and args.stage not in MULTI_SITE):
+        raise ValueError("multiple checkpoints require opening, draft or battle trials")
 
     def emit(rows):
         counts["sampled_games"] += 1
@@ -386,7 +388,7 @@ def main():
     cli.add_argument("--record-positions", action="store_true",
                      help="save final deals or battle continuations as .positions.gz")
     cli.add_argument("--align-draft", action="store_true",
-                     help="pair the random draws by seat and offer in draft trials only")
+                     help="pair random draws by seat and offer in opening or draft trials")
     cli.add_argument("--proposer", type=Path,
                      help="compare decisions where another stage checkpoint prefers a different move")
     cli.add_argument("--output", required=True, type=Path)

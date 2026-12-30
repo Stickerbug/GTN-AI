@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .arena import run
 from .panel import compare
-from .trials import DRAFT_TARGETS, STAGES, collect
+from .trials import DRAFT_TARGETS, MULTI_SITE, STAGES, collect
 
 
 def lineup(args, checkpoint):
@@ -44,7 +44,7 @@ def paired_candidate(args, best, prior, stage, start, path):
         cfg = argparse.Namespace(game=args.game, engine=args.engine, vanilla=args.vanilla,
                                  public_key=args.public_key, output=output, stage=stage, trials=size, close_margin=gap,
                                  followup_margin=args.followup_margin if stage == "battle" else None,
-                                 processes=args.processes, sites=args.sites if stage in ("draft", "battle") else 1,
+                                 processes=args.processes, sites=args.sites if stage in MULTI_SITE else 1,
                                  seed=start, policy_a=policy, policy_b=str(rival))
         report = collect(cfg)
         (path / f"trial-{i}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -112,7 +112,7 @@ def main():
     p.add_argument("--lr", type=float, help="learning rate for paired updates")
     p.add_argument("--ridge", type=float, help="regularization for paired action effects")
     p.add_argument("--caution", type=float, help="uncertainty penalty for paired action effects")
-    p.add_argument("--sites", type=int, default=1, help="share an original game across draft or battle trials")
+    p.add_argument("--sites", type=int, default=1, help="share an original game across opening, draft or battle trials")
     p.add_argument("--close-margin", type=float, help="compare close alternatives within this logit gap")
     p.add_argument("--followup-margin", type=float, help="branch once more on the next choice in the same turn")
     p.add_argument("--random-trials", type=int, default=0, help="reserve part of --trials for unrestricted exploration")
@@ -142,8 +142,8 @@ def main():
         p.error("--ridge requires --stages and a finite positive number")
     if a.caution is not None and not (a.stages and 0 <= a.caution < math.inf):
         p.error("--caution requires --stages and a finite nonnegative number")
-    if a.sites < 1 or (a.sites > 1 and not {"draft", "battle"}.intersection(a.stages or ())):
-        p.error("--sites needs a positive count and a draft or battle stage for multiple points")
+    if a.sites < 1 or (a.sites > 1 and not set(MULTI_SITE).intersection(a.stages or ())):
+        p.error("--sites needs a positive count and opening, draft or battle trials for multiple points")
     for gap in (a.close_margin, a.followup_margin):
         if gap is not None and (not a.stages or not 0 < gap < math.inf):
             p.error("decision margins require --stages and a positive finite number")

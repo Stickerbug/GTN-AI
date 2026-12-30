@@ -27,7 +27,7 @@ except ImportError:
 
 @contextmanager
 def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
-           *, require_full=False, checkpoint=False, phase_views=False, align_draft=False,
+           *, require_full=False, checkpoint=False, phase_views=False, align_draft=False, align_events=False,
            fixed_draft=False, opponent_draft=False):
     # Do not pass database paths, service configuration, or signing secrets.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
@@ -51,6 +51,8 @@ def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Pa
                 raise ValueError("this lab engine lacks separate round-zero views")
             if align_draft and not info.get("align_draft"):
                 raise ValueError("this lab engine lacks paired draft streams")
+            if align_events and not info.get("align_events"):
+                raise ValueError("this lab engine lacks paired opening refreshes")
             if fixed_draft and not info.get("fixed_draft"):
                 raise ValueError("this lab engine cannot re-deal fixed drafts")
             if opponent_draft and not info.get("opponent_draft"):
@@ -155,8 +157,10 @@ def run(args, *, jobs=None):
     start = time.monotonic()
     n = args.games or args.pairs
     align = getattr(args, "align_draft", False)
-    if align and (jobs is None or getattr(args, "stage", None) != "draft" or args.view != "a"):
-        raise ValueError("aligned draws are for single-seat draft trials only")
+    stage = getattr(args, "stage", None)
+    if align and (jobs is None or stage not in ("opening", "draft") or args.view != "a"):
+        raise ValueError("aligned draws are for single-seat opening and draft trials only")
+    align_events = align and stage == "opening"
     path = getattr(args, "fixed_drafts", None)
     opponent = getattr(args, "opponent_drafts", None)
     if opponent is not None and (path is not None or getattr(args, "shared_opening", False)):
@@ -191,6 +195,8 @@ def run(args, *, jobs=None):
         command = ep.start(view, opening)
         if align:
             command["align_draft"] = True
+            if align_events:
+                command["align_events"] = True
         if fixed is not None:
             lineup = fixed[ep.seed - args.seed]
             if opponent is not None:
@@ -219,7 +225,8 @@ def run(args, *, jobs=None):
             proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key,
                                                   require_full=view != "none", phase_views=opening is not None,
                                                   checkpoint=getattr(args, "checkpoint", False), align_draft=align,
-                                                  fixed_draft=path is not None, opponent_draft=opponent is not None))
+                                                  align_events=align_events, fixed_draft=path is not None,
+                                                  opponent_draft=opponent is not None))
             if workers and fp != fingerprint:
                 raise ValueError("inconsistent game versions")
             fingerprint = fp

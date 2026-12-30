@@ -19,7 +19,7 @@ from .features import FORMAT, VOCAB, greedy_index, opponent_view, rules
 from .model import _ranges, batch, device_for, digest_of, encode, load_policy
 from .positions import snapshot
 from .train import batches, save_epoch
-from .trials import DRAFT_TARGETS, stage
+from .trials import DRAFT_TARGETS, MULTI_SITE, stage
 
 
 class NoImprovement(ValueError):
@@ -46,7 +46,7 @@ def read_trials(paths, policy, previous=(), *, one_step=False):
                     raise ValueError("duplicate trial seed")
                 seen.add(seed)
                 sites = packet.get("sites", (packet,))
-                if not sites or (len(sites) > 1 and sites[0]["stage"] not in ("battle", "draft")):
+                if not sites or (len(sites) > 1 and sites[0]["stage"] not in MULTI_SITE):
                     raise ValueError("invalid intervention group")
                 focus = focus or sites[0]["stage"]
                 control = {k: sites[0][k] for k in ("seat", "policy", "control")}
@@ -113,7 +113,16 @@ def pack_trials(args, policy):
                 for card in player["draft_picks"] + player["draft_options"]:
                     if card["def_id"] not in profiles:
                         profiles[card["def_id"]] = profile(card)
-            if args.draft_targets == "budget" and row["stage"] == "draft":
+            if row["stage"] == "opening" and args.field_trials:
+                # Event refreshes share their budget with later card offers.
+                for i, action in enumerate(row["legal_actions"]):
+                    if action["kind"] == "reroll_opening_event":
+                        slots.append(start + i)
+                        amount = row["observation"]["self"]["rerolls"]
+                        keys.append(columns.setdefault(amount, len(columns)))
+                        values.append(1.)
+                start += len(row["legal_actions"])
+            elif args.draft_targets == "budget" and row["stage"] == "draft":
                 context = list(pick_features(row["observation"])) if args.field_trials else None
                 for i, action in enumerate(row["legal_actions"]):
                     if action["kind"] == "draft_reroll":
@@ -146,6 +155,7 @@ def pack_trials(args, policy):
     data = encode(menus())
     if picks:
         data["matchups"] = matchup_matrix(picks, start)
+    if split is not None:
         data["field_start"] = split
     if profiles:
         data["draft_profiles"] = profiles
@@ -261,7 +271,7 @@ def targets(rows, data, net, args, current, gain=None):
         labels, changed = field_targets(reference[:current], x, offsets, differences, outcomes,
                                         data["field_start"], args)
         if not changed:
-            raise NoImprovement("no draft changes supported across opponents")
+            raise NoImprovement("no changes supported across opponents")
         return labels, changed
     coef, cov = estimate(differences, outcomes, args.ridge)
     if rows[0]["stage"] == "battle":
@@ -341,7 +351,7 @@ def main(argv=None):
     p.add_argument("--evidence", nargs="+", type=Path, default=[],
                    help="older pairs for this stage, used only to estimate action effects")
     p.add_argument("--field-trials", type=Path, nargs="+",
-                   help="second draft trial group for independent effect estimates, used with --draft-targets budget")
+                   help="independent opponent pool for opening trials or budget-aware draft training")
     p.add_argument("--field-weight", type=float, help="weight of the second group (default 0.5)")
     p.add_argument("--disagreement", type=float, help="penalty per point of disagreement (default 0.25)")
     p.add_argument("--init", required=True, type=Path)
@@ -369,8 +379,6 @@ def main(argv=None):
     if args.position_weight is not None and (not args.positions or not 0 < args.position_weight <= 1):
         p.error("--position-weight requires --positions and a weight in (0, 1]")
     if args.field_trials:
-        if args.draft_targets != "budget":
-            p.error("--field-trials requires --draft-targets budget")
         args.field_weight = .5 if args.field_weight is None else args.field_weight
         args.disagreement = .25 if args.disagreement is None else args.disagreement
         if not 0 < args.field_weight < 1 or not 0 <= args.disagreement < math.inf:
@@ -380,7 +388,8 @@ def main(argv=None):
     if args.preference_weight is not None:
         if not 0 < args.preference_weight < math.inf:
             p.error("--preference-weight must be finite and positive")
-        if args.evidence or args.context or args.draft_targets != "all" or args.ridge is not None or args.caution is not None:
+        if (args.evidence or args.field_trials or args.context or args.draft_targets != "all"
+                or args.ridge is not None or args.caution is not None):
             p.error("preference updates cannot use the regression teacher or historical evidence")
     else:
         args.ridge = 12 if args.ridge is None else args.ridge
@@ -398,6 +407,8 @@ def main(argv=None):
     rows, data, current = pack_trials(args, policy)
     if args.draft_targets != "all" and rows[0]["stage"] != "draft":
         p.error("--draft-targets requires draft trials")
+    if args.field_trials and rows[0]["stage"] != "opening" and args.draft_targets != "budget":
+        p.error("--field-trials requires opening trials or --draft-targets budget")
     if args.isolate_deck and (not args.positions or rows[0]["stage"] != "draft"):
         p.error("--isolate-deck requires draft trials with --positions")
     summary = dict(stage=rows[0]["stage"], trials=current, seed=args.seed, epochs=args.epochs, lr=args.lr,
