@@ -36,6 +36,8 @@ if [[ -f gtn-server ]]; then
     seed=${3:?supply the first unused seed}
     count=${4:?supply the number of original games}
     [[ $seed =~ ^[0-9]+$ && $count =~ ^[1-9][0-9]*$ ]]
+    refit=${5:-}
+    [[ -z $refit || $refit =~ ^[1-9][0-9]*$ ]]
     init=opening.pt
     trainer=improve
     rollout=()
@@ -77,25 +79,58 @@ if [[ -f gtn-server ]]; then
     if [[ $trainer == improve ]]; then
         fit+=(--cache cache --seed "$seed")
     fi
-    # Reject incompatible battle checkpoints before spending a job on rollouts.
-    if [[ $stage == battle ]]; then
-        "$py" - "$trainer" <<'PY'
+    # Run the same weighted embedding and optimizer path before collecting
+    # thousands of games. Some worker installations lack this HIP kernel.
+    if [[ $trainer == improve ]]; then
+        "$py" -m p3.probe --cache cache --device cuda --steps 1
+    fi
+    if [[ -n $refit ]]; then
+        source_job="$root/runs/$refit"
+        # Copy only the non-executable training inputs. Verify in this new
+        # directory and leave all original results untouched.
+        for file in "${outputs[@]}"; do
+            cp "$source_job/$file" "$job/$file"
+        done
+        (cd "$job" && sha256sum "${outputs[@]}" | cmp - "$source_job/ROLLOUTS.sha256")
+    fi
+    if [[ $stage == battle || -n $refit ]]; then
+        "$py" - "$trainer" "$2" "$stage" "$seed" "$count" "$refit" "$job" <<'PY'
+import json
 import sys
-from p3.model import load_policy
-if bool(load_policy("battle.pt").tactics) != (sys.argv[1] != "improve"):
+from pathlib import Path
+from p3.model import StagedPolicy, load_policy
+
+trainer, mode, stage, seed, count, refit, job = sys.argv[1:]
+battle = load_policy("battle.pt")
+if stage == "battle" and bool(battle.tactics) != (trainer != "improve"):
     raise SystemExit("Use refine or response for tactical weights, battle or positions for plain weights.")
+if refit:
+    model = StagedPolicy(load_policy("opening.pt"), battle)
+    info = json.loads((Path(job) / "trials.json").read_bytes())
+    expected = dict(seed=int(seed), next_seed=int(seed) + int(count), stage=stage, fingerprint=model.fingerprint,
+                    sites={"opening": 1, "draft": 4, "battle": 4}.get(mode, 5), contrast_rate=1.,
+                    policies=["greedy:" + model.digest] * 2, contrast="response" if mode == "response" else None,
+                    record_positions=mode in ("decks", "positions", "refine", "response"), align_draft=mode == "decks",
+                    followup_margin=4 if mode == "battle" else None,
+                    close_margin={"battle": 2.5, "positions": 3, "refine": 5.5}.get(mode))
+    for key, value in expected.items():
+        if info.get(key, False if isinstance(value, bool) else None) != value:
+            raise SystemExit(f"Source job {refit} has incompatible {key}")
+    print(f"Refitting job {refit} from {info['compared']} comparisons")
 PY
     fi
-    # Unzipping on another host can drop the executable bit. Keep the
-    # verified release read-only and give just this job its own executable.
-    install -m 700 gtn-server "$job/gtn-server"
-    policy='opening.pt|battle.pt'
-    "$py" -m p3.trials --game "$job" --engine "$job/gtn-server" \
-        --vanilla "Vanilla Cards.gtnmod" --public-key public.pem \
-        --stage "$stage" --seed "$seed" --trials "$count" --processes "${SLURM_CPUS_PER_TASK:?}" \
-        --policy-a "$policy" --policy-b "$policy" "${rollout[@]}" \
-        --output "$job/trials.jsonl.gz" | tee "$job/trials.json"
-    echo "Rollouts complete $(date -Is)"
+    if [[ -z $refit ]]; then
+        # Unzipping on another host can drop the executable bit. Keep the
+        # verified release read-only and give just this job its own executable.
+        install -m 700 gtn-server "$job/gtn-server"
+        policy='opening.pt|battle.pt'
+        "$py" -m p3.trials --game "$job" --engine "$job/gtn-server" \
+            --vanilla "Vanilla Cards.gtnmod" --public-key public.pem \
+            --stage "$stage" --seed "$seed" --trials "$count" --processes "${SLURM_CPUS_PER_TASK:?}" \
+            --policy-a "$policy" --policy-b "$policy" "${rollout[@]}" \
+            --output "$job/trials.jsonl.gz" | tee "$job/trials.json"
+        echo "Rollouts complete $(date -Is)"
+    fi
     # A failed accelerator run must not invalidate completed simulation data.
     (cd "$job" && sha256sum "${outputs[@]}" > ROLLOUTS.sha256)
     "$py" -m "p3.$trainer" "$job/trials.jsonl.gz" --init "$init" --device cuda \
