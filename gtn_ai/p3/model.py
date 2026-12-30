@@ -7,7 +7,7 @@ from array import array
 import torch
 from torch import nn
 
-from .features import EMBEDDINGS, FORMAT, VOCAB, action_features, rules, state_features
+from .features import EMBEDDINGS, FORMAT, VOCAB, menu_features, rules
 
 
 def encode(rows):
@@ -21,10 +21,8 @@ def encode(rows):
         offsets.append(len(ids))
 
     for row in rows:
-        obs = row["observation"]
-        bag(state_features(obs))
-        for action in row["legal_actions"]:
-            bag(action_features(obs, action))
+        for features in menu_features(row):
+            bag(features)
         menus.append(len(offsets) - 1)
     return {
         "ids": torch.frombuffer(ids, dtype=torch.int32),

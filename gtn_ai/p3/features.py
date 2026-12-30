@@ -43,9 +43,9 @@ def effect_token(side, key):
     return VOCAB + 2 * (token("layer", key) % (EFFECT_BUCKETS // 2)) + int(side == "opponent")
 
 
-def numbers(prefix, obj, feature=token):
+def numbers(prefix, obj, feature=token, omit=()):
     for key, x in obj.items():
-        if isinstance(x, (int, float)) and x:
+        if x and isinstance(x, (int, float)) and key not in omit:
             yield feature(prefix, key), log1p(abs(x)) * (1 if x > 0 else -1)
 
 
@@ -58,7 +58,7 @@ def card_features(card):
     for flag in card.get("disabled_flags") or ():
         yield token("disabled", flag), 1
     # Include modified cost, damage, charge and temporary effects from the live projection.
-    yield from numbers("card", {k: v for k, v in card.items() if k not in ("slot", "base_hits")})
+    yield from numbers("card", card, omit=("slot", "base_hits"))
     yield token("hits"), card.get("base_hits", 1)
 
 
@@ -108,7 +108,7 @@ def state_features(obs):
         for card in opponent.get("hand", ()):
             for flag in card.get("flags", ()):
                 yield token("opp.flag", flag), 1
-            yield from numbers("opp.hand", {k:v for k,v in card.items() if k != "slot"})
+            yield from numbers("opp.hand", card, omit=("slot",))
     sub = me.get("sub_choice") or {}
     if sub:
         yield token("sub", sub["mode"]), 1
@@ -116,7 +116,7 @@ def state_features(obs):
             yield token("product", sub["product"].get("def_id")), 1
     for side in ("self", "opponent"):
         player = obs.get(side, {})
-        yield from numbers(side, {k: v for k, v in player.items() if k != "player_id"})
+        yield from numbers(side, player, omit=("player_id",))
         yield from numbers(side + ".status", player.get("statuses", {}))
         if player.get("effects"):
             yield from numbers(side, player["effects"], effect_token)
@@ -147,7 +147,17 @@ def state_features(obs):
         yield token(f"{actor}.{step['kind']}", card), 1 / (1 + i * 0.2)
 
 
-def action_features(obs, action):
+def menu_features(row):
+    """One cache per menu. The same card occurs in many possible exchanges."""
+    obs, actions = row["observation"], row["legal_actions"]
+    yield state_features(obs)
+    memo = {} if (len(actions) > 3 and actions[0]["kind"] in
+                  ("mulligan_submit", "submit_event_sub_choice", "select_choice")) else None
+    for action in actions:
+        yield action_features(obs, action, memo)
+
+
+def action_features(obs, action, memo=None):
     kind, data = action["kind"], action["payload"]
     me = obs["self"]
     yield token("act", kind), 1
@@ -182,7 +192,13 @@ def action_features(obs, action):
     if cards and kind == "select_choice" and obs["pending"].get("keep_first"):
         yield token("keep", cards[0].get("def_id")), 1
     for i, card in enumerate(cards):
-        yield from card_features(card)
+        if memo is None:
+            yield from card_features(card)
+        else:
+            key = id(card)
+            if key not in memo:
+                memo[key] = tuple(card_features(card))
+            yield from memo[key]
         if kind in ("play_card", "mulligan_submit", "use_trigger"):
             if target is not None:
                 yield token("target_type", (target == obs["seat"], card.get("card_type"))), 1

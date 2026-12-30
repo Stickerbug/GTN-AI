@@ -3,20 +3,18 @@ from __future__ import annotations
 
 import numpy as np
 
-from .features import FORMAT, action_features, greedy_index, opponent_view, rules, state_features
+from .features import FORMAT, greedy_index, menu_features, opponent_view, rules
 
 
 def inputs(row):
-    obs = row["observation"]
-    bags = [state_features(obs)] + [action_features(obs, a) for a in row["legal_actions"]]
     ids, weights, indices = [], [], []
-    for index, bag in enumerate(bags):
+    for index, bag in enumerate(menu_features(row)):
         for key, weight in bag:
             ids.append(key)
             weights.append(weight)
             indices.append(index)
     return dict(ids=np.asarray(ids, dtype=np.int64), weights=np.asarray(weights, dtype=np.float32),
-                indices=np.asarray(indices, dtype=np.int64), actions=np.arange(1, len(bags), dtype=np.int64))
+                indices=np.asarray(indices, dtype=np.int64), actions=np.arange(1, 1 + len(row["legal_actions"]), dtype=np.int64))
 
 
 class OnnxPolicy:
