@@ -16,6 +16,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .features import greedy_index
+
 
 @contextmanager
 def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
@@ -102,12 +104,12 @@ def random_opening(row, rng, default):
 def choose(logits, rng, sample):
     if not logits or not all(map(math.isfinite, logits)):
         raise ValueError("empty or nonfinite logits")
-    best = max(range(len(logits)), key=logits.__getitem__)
     if not sample:
-        return best, 0.
-    weights = [math.exp(x - logits[best]) for x in logits]
+        return greedy_index(logits), 0.
+    peak = max(logits)
+    weights = [math.exp(x - peak) for x in logits]
     i = rng.choices(range(len(weights)), weights=weights)[0]
-    return i, logits[i] - logits[best] - math.log(sum(weights))
+    return i, logits[i] - peak - math.log(sum(weights))
 
 
 def report(scores, actions, engines, fingerprint, decisions, elapsed, errors):

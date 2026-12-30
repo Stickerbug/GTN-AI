@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .features import FORMAT, action_features, opponent_view, rules, state_features
+from .features import FORMAT, action_features, greedy_index, opponent_view, rules, state_features
 
 
 def inputs(row):
@@ -48,4 +48,4 @@ class OnnxPolicy:
     def select_action(self, observation, legal_actions):
         row = dict(observation=observation, legal_actions=[a.to_dict() for a in legal_actions])
         scores, _ = self.scores(row)
-        return legal_actions[int(scores.argmax())]
+        return legal_actions[greedy_index(scores)]

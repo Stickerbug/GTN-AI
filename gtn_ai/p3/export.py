@@ -9,7 +9,7 @@ import numpy as np
 import onnx
 import torch
 
-from .features import FORMAT
+from .features import FORMAT, greedy_index
 from .model import load_policy
 from .runtime import OnnxPolicy, inputs
 from .train import episodes
@@ -48,7 +48,7 @@ def export(policy, rows, output):
         actual, head = cpu.scores(row)
         np.testing.assert_allclose(actual, logits, rtol=2e-5, atol=2e-5)
         np.testing.assert_allclose(head, value, rtol=2e-5, atol=2e-5)
-        if actual.argmax() != np.argmax(logits) and max(logits) - logits[actual.argmax()] > 2e-5:
+        if greedy_index(actual) != greedy_index(logits):
             raise ValueError("ONNX changed action ranking")
     with output.open("xb") as stream:
         stream.write(blob)
