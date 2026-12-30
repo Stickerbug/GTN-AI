@@ -52,38 +52,49 @@ def challenger(row, logits, chosen, margin):
 class Trial(Episode):
     """A pair uses the same seed, same seats and same policies, unlike a match evaluation."""
 
-    def __init__(self, seed, phase, emit, margin=None, followup=None):
+    def __init__(self, seed, phase, emit, margin=None, followup=None, sites=1):
         super().__init__(seed, seed % 2)
         self.phase, self.emit, self.margin = phase, emit, margin
         self.probe = random.Random(f"intervention/{phase}/{seed}")
-        self.skip = None
-        self.sample = None
-        self.followup = followup
-        self.arm = "control"
+        self.skip = self.draft_points = None
+        self.visited = 0
+        self.samples, self.replays = [], []
+        self.sites, self.followup = sites, followup
+        self.point, self.arm = None, "control"
         self.restoring = self.next_choice = False
 
+    @property
+    def sample(self):
+        return self.samples[-1 if self.point is None else self.point]
+
     def alternative(self, row, index, logits):
-        if self.skip is None:
-            # Set the search depth before seeing any later menu or outcome.
-            if self.phase == "draft":
-                # A reroll consumes a decision but does not advance the pick.
-                # Sample the full reachable range up front, even if unused
-                # rerolls leave some trials without an intervention.
+        # Choose positions without looking at any later menus or outcomes.
+        if self.phase == "draft":
+            if self.draft_points is None:
                 me = row["observation"]["self"]
-                picks = me["draft_target"] - len(me["draft_picks"])
-                self.skip = self.probe.randrange(max(1, picks + me["rerolls"]))
-            elif self.phase == "battle":
+                # A reroll consumes a decision but does not advance the pick.
+                n = max(1, me["draft_target"] - len(me["draft_picks"]) + me["rerolls"])
+                self.draft_points = sorted(self.probe.sample(range(n), min(n, self.sites)), reverse=True)
+            self.visited += 1
+            if not self.draft_points or self.visited <= self.draft_points[-1]:
+                return None
+        elif self.phase == "battle":
+            if self.skip is None:
                 mean = 5 if self.margin is not None else 9
                 self.skip = int(self.probe.expovariate(1 / mean))
-            else:
-                self.skip = 0
-        if self.skip:
-            self.skip -= 1
-            return None
+            if self.skip:
+                self.skip -= 1
+                return None
         if self.margin is not None:
-            return challenger(row, logits, index, self.margin)
-        alt = self.probe.randrange(len(row["legal_actions"]) - 1)
-        return alt + int(alt >= index)
+            alt = challenger(row, logits, index, self.margin)
+        else:
+            alt = self.probe.randrange(len(row["legal_actions"]) - 1)
+            alt += int(alt >= index)
+        if alt is not None:
+            self.skip = None
+            if self.draft_points:
+                self.draft_points.pop()
+        return alt
 
     def verify(self, sample, row, policy, index):
         if (index != sample["original"] or policy != sample["policy"] or
@@ -114,45 +125,56 @@ class Trial(Episode):
             self.next_choice = self.followup is not None
             index = self.sample["original" if self.arm == "control" else "other"]
         elif self.side(row) == 0:
-            if self.sample is None and stage(row) == self.phase:
+            if self.next_choice:
+                self.next_choice = False
+                index = self.follow(row, policy, index, logits)
+            elif self.point is None and len(self.samples) < self.sites and stage(row) == self.phase:
                 alt = self.alternative(row, index, logits)
                 if alt is not None:
                     if opponent_view(row["observation"]) != "full":
                         raise ValueError("trial seat does not have the requested opponent view")
-                    self.sample = dict(row, seed=self.seed, stage=self.phase, policy=policy, original=index, other=alt)
+                    self.samples.append(dict(row, seed=self.seed, stage=self.phase, policy=policy,
+                                             original=index, other=alt))
+                    self.next_choice = self.followup is not None
                     save = True
-            elif self.next_choice:
-                self.next_choice = False
-                index = self.follow(row, policy, index, logits)
-        if save:
-            self.next_choice = self.followup is not None
         action = super().record(row, policy, index, logp, value, False)
-        return {"save": action} if save else action
+        return {"save": action, "point": len(self.samples) - 1} if save else action
 
     def finish(self, winner, stream):
         score = super().finish(winner, stream)
-        if self.sample is None:
+        if not self.samples:
             return score
-        branch = self.sample.get("followups", {}).get(self.arm)
-        if self.restoring or (branch is not None and self.next_choice):
-            raise ValueError(f"missing replay decision for {self.seed}")
-        if self.arm not in self.sample:
-            self.sample[self.arm] = score
-            if branch is not None:
-                branch["control"] = score
-                self.restoring = True
-                return score
+        if self.point is None:
+            # Every point lies on this unmodified line. Reuse its outcome,
+            # never collect extra roots on a counterfactual continuation.
+            for i, row in reversed(list(enumerate(self.samples))):
+                row["control"] = score
+                self.replays.append((i, "treatment"))
+                branch = row.get("followups", {}).get("control")
+                if branch is not None:
+                    branch["control"] = score
+                    self.replays.append((i, "control"))
         else:
-            branch["treatment"] = score
-        if self.arm == "control":
-            self.arm = "treatment"
+            branch = self.sample.get("followups", {}).get(self.arm)
+            if self.restoring or (branch is not None and self.next_choice):
+                raise ValueError(f"missing replay decision for {self.seed}")
+            if self.arm not in self.sample:
+                self.sample[self.arm] = score
+                if branch is not None:
+                    branch["control"] = score
+                    self.replays.append((self.point, self.arm))
+            else:
+                branch["treatment"] = score
+        if self.replays:
+            self.point, self.arm = self.replays.pop()
             self.restoring = True
         else:
-            self.emit(self.sample)
+            self.emit(self.samples)
         return score
 
     def resume(self):
-        return self.restoring
+        if self.restoring:
+            return {"resume": True, "point": self.point}
 
 
 def collect(args):
@@ -164,18 +186,26 @@ def collect(args):
     if followup is not None and args.stage != "battle":
         raise ValueError("a same-turn follow-up requires a battle decision")
 
-    def emit(row):
-        counts["compared"] += 1
-        counts["changed_result"] += int(row["treatment"] != row["control"])
-        for child in row.get("followups", {}).values():
-            counts["followups"] += 1
-            counts["changed_followup"] += int(child["treatment"] != child["control"])
-        out.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sites = getattr(args, "sites", 1)
+    if sites < 1 or (sites > 1 and args.stage not in ("draft", "battle")):
+        raise ValueError("multiple checkpoints require a draft or battle stage")
 
-    jobs = (Trial(seed, args.stage, emit, margin, followup) for seed in range(args.seed, args.seed + args.trials))
+    def emit(rows):
+        counts["sampled_games"] += 1
+        for row in rows:
+            counts["compared"] += 1
+            counts["changed_result"] += int(row["treatment"] != row["control"])
+            for child in row.get("followups", {}).values():
+                counts["followups"] += 1
+                counts["changed_followup"] += int(child["treatment"] != child["control"])
+        packet = rows[0] if len(rows) == 1 else {"seed": rows[0]["seed"], "sites": rows}
+        out.write(json.dumps(packet, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    jobs = (Trial(seed, args.stage, emit, margin, followup, sites)
+            for seed in range(args.seed, args.seed + args.trials))
     cfg = argparse.Namespace(**vars(args))
     cfg.output, cfg.games, cfg.workers, cfg.batch = None, args.trials, 1, 64
-    cfg.checkpoint = True
+    cfg.checkpoint = sites
     cfg.view, cfg.sample_a, cfg.sample_b, cfg.device = "a", False, False, "cpu"
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as work:
@@ -186,7 +216,7 @@ def collect(args):
             raise RuntimeError(f"discard incomplete trials: {report['errors'][:3]}")
         args.output.hardlink_to(archive)
     return dict(counts, games=report["games"], decisions=report["decisions"],
-                stage=args.stage, seed=args.seed, close_margin=margin, followup_margin=followup,
+                stage=args.stage, seed=args.seed, sites=sites, close_margin=margin, followup_margin=followup,
                 next_seed=args.seed + args.trials, policies=report["policies"],
                 fingerprint=report["fingerprint"])
 
@@ -200,6 +230,7 @@ def main():
     cli.add_argument("--seed", type=int, required=True)
     cli.add_argument("--trials", type=int, required=True)
     cli.add_argument("--stage", choices=STAGES, required=True)
+    cli.add_argument("--sites", type=int, default=1, help="maximum interventions sharing an original game")
     cli.add_argument("--close-margin", type=float, help="compare distinct top moves within this logit gap")
     cli.add_argument("--followup-margin", type=float, help="try an alternative next action on both battle lines")
     cli.add_argument("--output", required=True, type=Path)

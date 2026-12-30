@@ -43,14 +43,21 @@ def paired_candidate(args, best, prior, stage, start, path):
         cfg = argparse.Namespace(game=args.game, engine=args.engine, vanilla=args.vanilla,
                                  public_key=args.public_key, output=output, stage=stage, trials=size, close_margin=gap,
                                  followup_margin=args.followup_margin if stage == "battle" else None,
+                                 sites=args.sites if stage in ("draft", "battle") else 1,
                                  seed=start, policy_a=policy, policy_b=str(rival))
         report = collect(cfg)
         (path / f"trial-{i}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         start = report["next_seed"]
         files.append(str(output))
     try:
-        options = ["--caution", "0.35"] if stage == "battle" and margin is not None else []
-        improve.main([*files, "--init", str(best), "--cache", str(args.cache), "--context", *options,
+        options = ["--context"] if args.context else []
+        if args.ridge is not None:
+            options.extend(["--ridge", str(args.ridge)])
+        if args.caution is not None:
+            options.extend(["--caution", str(args.caution)])
+        elif stage == "battle" and margin is not None:
+            options.extend(["--caution", "0.35"])
+        improve.main([*files, "--init", str(best), "--cache", str(args.cache), *options,
                       "--output", str(path / "candidate.pt"), "--seed", str(start)])
     except improve.NoImprovement as exc:
         return str(exc)
@@ -85,6 +92,11 @@ def main():
     p.add_argument("--stages", nargs="+", choices=STAGES, help="one paired intervention round per stage")
     p.add_argument("--cache", type=Path, help="full-view rehearsal cache for --stages")
     p.add_argument("--trials", type=int, default=4096, help="trial pairs per stage")
+    p.add_argument("--context", action=argparse.BooleanOptionalAction, default=True,
+                   help="use the incumbent's frozen representation for paired effect estimates")
+    p.add_argument("--ridge", type=float, help="regularization for paired action effects")
+    p.add_argument("--caution", type=float, help="uncertainty penalty for paired action effects")
+    p.add_argument("--sites", type=int, default=1, help="share an original game across draft or battle trials")
     p.add_argument("--close-margin", type=float, help="compare close alternatives within this logit gap")
     p.add_argument("--followup-margin", type=float, help="branch once more on the next choice in the same turn")
     p.add_argument("--random-trials", type=int, default=0, help="reserve part of --trials for unrestricted exploration")
@@ -95,6 +107,12 @@ def main():
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
+    if a.ridge is not None and not (a.stages and 0 < a.ridge < math.inf):
+        p.error("--ridge requires --stages and a finite positive number")
+    if a.caution is not None and not (a.stages and 0 <= a.caution < math.inf):
+        p.error("--caution requires --stages and a finite nonnegative number")
+    if a.sites < 1 or (a.sites > 1 and not {"draft", "battle"}.intersection(a.stages or ())):
+        p.error("--sites needs a positive count and a draft or battle stage for multiple points")
     for gap in (a.close_margin, a.followup_margin):
         if gap is not None and (not a.stages or not 0 < gap < math.inf):
             p.error("decision margins require --stages and a positive finite number")

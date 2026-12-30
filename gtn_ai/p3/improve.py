@@ -5,6 +5,7 @@ import argparse
 import copy
 import gzip
 import json
+import math
 import random
 from pathlib import Path
 
@@ -36,28 +37,36 @@ def read_trials(paths, policy, previous=(), *, one_step=False):
 
     for path in paths:
         with gzip.open(path, "rb") as stream:
-            for row in map(decode_batch, stream):
-                focus = focus or row["stage"]
-                if row["seed"] in seen:
+            for packet in map(decode_batch, stream):
+                seed = packet["seed"]
+                if seed in seen:
                     raise ValueError("duplicate trial seed")
-                seen.add(row["seed"])
-                check(row)
-                # Treat the entire tree as one seed. Both initial moves can
-                # benefit from an improved follow-up, even the original move.
-                children = row.pop("followups", {})
-                if not one_step:
-                    for arm, branch in children.items():
-                        check(branch)
-                        if (focus != "battle" or arm not in ("control", "treatment")
-                                or branch["control"] != row[arm]
-                                or any(branch[k] != row[k] for k in ("seed", "seat", "policy"))
-                                or any(branch["observation"][k] != row["observation"][k]
-                                       for k in ("round", "current_player"))):
-                            raise ValueError("unrelated follow-up decision")
-                        row[arm] = max(row[arm], branch["treatment"])
-                yield row
-                if not one_step:
-                    yield from children.values()
+                seen.add(seed)
+                sites = packet.get("sites", (packet,))
+                if not sites or (len(sites) > 1 and sites[0]["stage"] not in ("battle", "draft")):
+                    raise ValueError("invalid intervention group")
+                focus = focus or sites[0]["stage"]
+                control = {k: sites[0][k] for k in ("seat", "policy", "control")}
+                for row in sites:
+                    if row["seed"] != seed or any(row[k] != v for k, v in control.items()):
+                        raise ValueError("inconsistent control line")
+                    check(row)
+                    # Treat the entire tree as one seed. Both initial moves can
+                    # benefit from an improved follow-up, even the original move.
+                    children = row.pop("followups", {})
+                    if not one_step:
+                        for arm, branch in children.items():
+                            check(branch)
+                            if (focus != "battle" or arm not in ("control", "treatment")
+                                    or branch["control"] != row[arm]
+                                    or any(branch[k] != row[k] for k in ("seed", "seat", "policy"))
+                                    or any(branch["observation"][k] != row["observation"][k]
+                                           for k in ("round", "current_player"))):
+                                raise ValueError("unrelated follow-up decision")
+                            row[arm] = max(row[arm], branch["treatment"])
+                    yield row
+                    if not one_step:
+                        yield from children.values()
 
 
 def pack_trials(args, policy):
@@ -192,7 +201,8 @@ def main(argv=None):
     p.add_argument("--one-step", action="store_true", help="ignore all follow-ups for a matched ablation")
     p.add_argument("--context", action="store_true", help="condition action effects on the current position")
     args = p.parse_args(argv)
-    if args.output.exists() or min(args.epochs, args.lr, args.ridge) <= 0 or args.caution < 0:
+    if (args.output.exists() or args.epochs <= 0 or not 0 < args.lr < math.inf
+            or not 0 < args.ridge < math.inf or not 0 <= args.caution < math.inf):
         p.error("use a new output path and positive training parameters")
     args.batch_size, args.device = 128, "cpu"
     torch.manual_seed(args.seed)

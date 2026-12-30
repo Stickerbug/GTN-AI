@@ -45,8 +45,8 @@ def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Pa
                 raise ValueError("unknown arena protocol")
             if require_full and not info.get("full_view"):
                 raise ValueError("this engine lacks the Phelren opponent view")
-            if checkpoint and not info.get("checkpoint"):
-                raise ValueError("paired trials need an updated lab engine with checkpoints")
+            if checkpoint and (not info.get("checkpoint") or checkpoint > info.get("max_checkpoints", 1)):
+                raise ValueError(f"lab engine must support {int(checkpoint)} checkpoint(s) per game")
             yield proc, info["loadout"]["ruleset_fingerprint"]
         finally:
             proc.stdin.close()
@@ -74,7 +74,7 @@ class Episode:
         return {"seed": self.seed, "full_view": {"none": 0, "a": 1 << self.swapped, "both": 3}[view]}
 
     def resume(self):
-        return False
+        return None
 
     def record(self, row, policy, index, logp, value, keep, logits=None):
         actor = self.side(row)
@@ -237,9 +237,9 @@ def run(args, *, jobs=None):
                         scores[ep.seed].append(ep.finish(row["winner"], stream))
                         for (side, action), count in ep.actions.items():
                             counts[side][action] += count
-                        if ep.resume():
+                        if resume := ep.resume():
                             ep.actions.clear()
-                            commands[i] = {"resume": True}
+                            commands[i] = resume
                             continue
                     episodes[i] = next(jobs, None)
                     if episodes[i]:
