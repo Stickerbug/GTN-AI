@@ -7,6 +7,7 @@ import gzip
 import json
 import math
 import random
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -69,14 +70,46 @@ def read_trials(paths, policy, previous=(), *, one_step=False):
                         yield from children.values()
 
 
+def reroll_features(player):
+    """Value a redraw relative to this pool and the remaining draft, during fitting only."""
+    pool = player["draft_options"]
+    kind = pool[0]["card_type"]
+    target, budget = player["draft_target"], player["rerolls"]
+    left = target - len(player["draft_picks"])
+    picked = Counter(c["card_type"] for c in player["draft_picks"])
+    yield ("draw", kind), 1.
+    yield ("available", budget), 1.
+    for name, x in (("draws", budget / 3), ("left", left / target), ("per", min(1., budget / left)),
+                    ("near", left <= 3), ("last", left == 1), ("fresh", not picked[kind])):
+        if x:
+            yield (name,), x
+            yield ("draw", kind, name), x
+    for card in pool:
+        yield ("set", card["def_id"]), .6
+    for name, count in picked.items():
+        yield ("picked", name), count / 3
+
+
 def pack_trials(args, policy):
     # Keep only labels once the encoder has consumed each complete position.
     rows, current = [], 0
+    # Keep only nonzeros until the number of different pools/cards is known.
+    columns, slots, keys, values = {}, [], [], []
+    start = 0
 
     def consume(paths):
+        nonlocal start
         for row in read_trials(paths, policy, rows, one_step=args.one_step):
             rows.append({k: row[k] for k in ("stage", "seed", "original", "other", "control", "treatment")})
-            if args.draft_targets == "cards":
+            if args.draft_targets == "budget" and row["stage"] == "draft":
+                for i, action in enumerate(row["legal_actions"]):
+                    if action["kind"] == "draft_reroll":
+                        for key, weight in reroll_features(row["observation"]["self"]):
+                            slots.append(start + i)
+                            keys.append(columns.setdefault(key, len(columns)))
+                            values.append(1.5 * weight)
+                start += len(row["legal_actions"])
+            elif args.draft_targets == "cards":
                 rows[-1]["reroll"] = next((i for i, a in enumerate(row["legal_actions"])
                                             if a["kind"] == "draft_reroll"), None)
             yield row
@@ -91,6 +124,10 @@ def pack_trials(args, policy):
             yield from consume(args.evidence)
 
     data = encode(menus())
+    if slots:
+        budget = torch.zeros(start, len(columns))
+        budget.index_put_((torch.tensor(slots), torch.tensor(keys)), torch.tensor(values), accumulate=True)
+        data["budget"] = budget
     return rows, data, current
 
 
@@ -130,6 +167,8 @@ def fit(rows, data, ridge, extra):
     x.clamp_(-1, 1)
     if extra:
         x = torch.cat((x, torch.cat(extra)[keep]), dim=1)
+    if "budget" in data:
+        x = torch.cat((x, data["budget"]), dim=1)
     features = x[pairs[:, 1]] - x[pairs[:, 0]]
     outcome = torch.tensor([row["treatment"] - row["control"] for row in rows])
     # A linear response model for *changes* in game score. It runs only in training.
@@ -241,7 +280,7 @@ def main(argv=None):
     p.add_argument("--ridge", type=float, help="regularization for the effect estimator (default 12)")
     p.add_argument("--caution", type=float, help="uncertainty penalty in standard errors (default 1)")
     p.add_argument("--draft-targets", choices=DRAFT_TARGETS, default="all",
-                   help="consider all moves, preserve reroll labels, or compare only played alternatives")
+                   help="consider all moves, keep rerolls, compare tested alternatives or model the redraw budget")
     p.add_argument("--one-step", action="store_true", help="ignore all follow-ups for a matched ablation")
     p.add_argument("--preference-weight", type=float, help="learn relative action odds directly from paired results")
     p.add_argument("--context", action="store_true", help="condition action effects on the current position")

@@ -16,7 +16,7 @@ from .features import SCORE_TOLERANCE, action_features, greedy_index, opponent_v
 
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
 CONTRASTS = {"response": "battle", "end_turn": "battle", "draft_reroll": "draft"}
-DRAFT_TARGETS = ("all", "cards", "tested")
+DRAFT_TARGETS = ("all", "cards", "tested", "budget")
 
 
 def stage(row):
