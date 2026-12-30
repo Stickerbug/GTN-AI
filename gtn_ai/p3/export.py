@@ -40,7 +40,7 @@ def export(policy, rows, output):
                           for name in [*args, "logits"]})
     model = onnx.load_model_from_string(buffer.getvalue())
     onnx.helper.set_model_props(model, dict(format=FORMAT, ruleset_fingerprint=policy.fingerprint,
-                                           digest=policy.digest))
+                                           opponent_view=policy.opponent_view, digest=policy.digest))
     onnx.checker.check_model(model)
     blob = model.SerializeToString()
     cpu = OnnxPolicy(blob)

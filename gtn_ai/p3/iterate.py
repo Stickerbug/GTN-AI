@@ -42,16 +42,19 @@ def main():
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
     best = a.init.resolve(strict=True)
+    import torch
+    initial = torch.load(best, map_location="meta", weights_only=True)
+    full = initial.get("opponent_view") == "full"
     if a.candidate:
         if a.rounds != 1:
             p.error("a supplied candidate can only be evaluated once per run")
-        import torch
         a.candidate = a.candidate.resolve(strict=True)
         # Check provenance before starting the engine. The arena verifies the actual weights.
         saved = torch.load(a.candidate, map_location="meta", weights_only=True)
-        initial = torch.load(best, map_location="meta", weights_only=True)
-        if saved["objective"] == "ppo" and saved["parent"] != initial["digest"]:
-            p.error("PPO candidate was sampled from a different checkpoint")
+        if saved.get("opponent_view", "public") != initial.get("opponent_view", "public"):
+            p.error("head-to-head evaluation needs matching opponent views")
+        if saved.get("parent") is not None and saved["parent"] != initial["digest"]:
+            p.error("candidate was trained from a different checkpoint")
     training_games = 0 if a.candidate else a.games
     stride = training_games + 2 * a.pairs
     if not ((a.candidate or a.games >= 4) and 0 < a.pairs and a.rounds > 0 and 1 <= a.batch <= 256
@@ -68,6 +71,7 @@ def main():
                 game=a.game, engine=a.engine or a.game / "target/release/gtn-server",
                 vanilla=a.vanilla, public_key=a.public_key, device=a.arena_device,
                 seed=seed, workers=a.workers, batch=a.batch, games=games, pairs=a.pairs,
+                view=("both" if label == "head" else "a") if full else "none",
                 policy_a=str(one), policy_b=str(two), sample_a=bool(games), sample_b=mirror,
                 output=(path / f"{label}.jsonl.gz") if games else None)
             report = run(args)

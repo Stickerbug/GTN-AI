@@ -1,4 +1,4 @@
-"""Shared public-state and variable-action encoder used for training and serving."""
+"""Shared policy-state and variable-action encoder used for training and serving."""
 from __future__ import annotations
 
 import hashlib
@@ -75,12 +75,15 @@ class Network(nn.Module):
         features = self.emb(ids, offsets, per_sample_weights=weights)
         return self.score_features(features, states, actions, valid)
 
-    def score_features(self, features, states, actions, valid):
+    def representations(self, features, states, actions, valid):
         state = self.state(features[states])
         options = self.action(features)[actions]
         pooled = (options * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True)
         context = self.context(torch.cat((state, pooled), -1))
-        x = torch.cat((options, options * context.unsqueeze(1)), -1)
+        return torch.cat((options, options * context.unsqueeze(1)), -1), context
+
+    def score_features(self, features, states, actions, valid):
+        x, context = self.representations(features, states, actions, valid)
         logits = self.score(x).squeeze(-1).masked_fill(~valid, -1e9)
         return logits, self.value(context).squeeze(-1)
 
@@ -105,10 +108,11 @@ def digest_of(state):
 
 
 class Policy:
-    def __init__(self, net, fingerprint, digest, device):
+    def __init__(self, net, fingerprint, digest, device, opponent_view):
         self.net = net.eval()
         self.fingerprint = fingerprint
         self.digest = digest
+        self.opponent_view = opponent_view
         self.device = device
 
     @torch.inference_mode()
@@ -129,4 +133,5 @@ def load_policy(path, device="cpu"):
         raise ValueError("incompatible or invalid P3 checkpoint")
     net = Network()
     net.load_state_dict(saved["weights"])
-    return Policy(net.to(target), saved["fingerprint"], saved["digest"], target)
+    return Policy(net.to(target), saved["fingerprint"], saved["digest"], target,
+                  saved.get("opponent_view", "public"))

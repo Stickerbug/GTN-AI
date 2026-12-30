@@ -13,7 +13,7 @@ from pathlib import Path
 
 import torch
 
-from .features import FORMAT, rules
+from .features import FORMAT, opponent_view, rules
 from .model import Network, batch, device_for, digest_of, encode, load_policy
 
 SPLIT_VERSION = 2
@@ -81,6 +81,7 @@ def prepare(paths, directory, source):
     if any(directory.iterdir()):
         raise ValueError("use an empty cache directory or omit input files to reuse it")
     fingerprint = None
+    view = None
     seeds, buffer = {}, []
     shards = count = skipped = 0
     stats = []
@@ -105,6 +106,10 @@ def prepare(paths, directory, source):
                 raise ValueError("mixed rulesets in trajectories")
         kept = 0
         for row in training_rows(game, source):
+            perspective = opponent_view(row["observation"])
+            view = view or perspective
+            if perspective != view:
+                raise ValueError("training cannot mix public and full opponent views")
             group = seeds.setdefault(row["seed"], len(seeds))
             if group == len(stats):
                 stats.append([0, 0., 0.])
@@ -125,7 +130,7 @@ def prepare(paths, directory, source):
     held = set(holdout)
     # Fit the advantage normalization exclusively on the training partition.
     n, total, square = (sum(stat[k] for i, stat in enumerate(stats) if i not in held) for k in range(3))
-    manifest = dict(format=FORMAT, split_version=SPLIT_VERSION, fingerprint=fingerprint, source=source,
+    manifest = dict(format=FORMAT, split_version=SPLIT_VERSION, fingerprint=fingerprint, source=source, opponent_view=view,
                     count=count, skipped=skipped, shards=shards, seeds=len(seeds), holdout=holdout,
                     mean=total / n, std=math.sqrt(max(square / n - (total / n)**2, 1e-8)))
     (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -260,7 +265,8 @@ def main():
     if info.get("split_version") != SPLIT_VERSION:
         raise ValueError("stale train/validation split; rebuild the cache from JSONL in a new directory")
     if (info["format"] != FORMAT or info["source"] != source
-            or (init and init.fingerprint != info["fingerprint"])):
+            or (init and (init.fingerprint != info["fingerprint"] or
+                          init.opponent_view != info.get("opponent_view", "public")))):
         raise ValueError("cache, ruleset or sampling policy mismatch")
     print(json.dumps(dict(device=str(args.device), torch=torch.__version__, samples=info["count"],
                           ignored=info["skipped"], seeds=info["seeds"], held_out=len(info["holdout"]),
@@ -279,6 +285,7 @@ def main():
         digest = digest_of(weights)
         save_epoch(args.output, dict(format=FORMAT, weights=weights, fingerprint=info["fingerprint"],
                                      digest=digest, epoch=epoch, parent=init.digest if init else None,
+                                     opponent_view=info.get("opponent_view", "public"),
                                      objective=args.objective, train=train, validation=val))
         print(json.dumps(dict(epoch=epoch, train=train, validation=val, digest=digest)), flush=True)
 

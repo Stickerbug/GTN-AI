@@ -9,6 +9,14 @@
 3. 每条数据保留一次决策所在的整局、席位和策略身份。训练特征只从可见投影和菜单提取。随机种子、动作标注、终局结果及策略身份只供分组、监督和审计。模型将同一局面的候选动作一起打分，价值头估计本方的终局结果。推理端只接受规则和卡包指纹匹配的模型。
 4. 驱动器只记录完整对局。任一步失败或达到 2048 步上限都会报告种子，退出码非零。丢弃本批，定位后重跑。策略表现只在未用于训练的种子上做换座比较。不要把模仿一致率当胜率。
 
+## 单向可见
+
+默认 `--view a` 跟随 A 方策略换座。A 能看到对手已经生成的开局选项、选牌进度、手牌、按抽取顺序排列的牌堆、弃牌与放逐区等对局信息，B 仍按玩家规则观察。只记录 A 方样本，双方共用同一权重时也一样。新数据需要支持 `full_view` 的 Rust 离线引擎。
+
+比较两代模型时用 `--view both`，只允许评估。两边都按玩家规则评估用 `--view none`。单测信息优势时可给 A、B 指定同一个权重并用 `--view a`。同一个训练缓存不能混入不同视角的样本。
+
+视角从采样缓存写入权重和 ONNX 元数据，推理健康接口通过 `opponent_view` 声明。AI 房间核对规则及卡包指纹后，只向声明 `full` 的全流程策略提供额外局面，普通玩家和观战端的接口不变。旧版公开视角权重只可在对应旧引擎中做对照。
+
 ## 本地生成与训练
 
 在 GTN-AI 根目录运行。使用 Python 3.10+ 和含 CPU PyTorch、NumPy 的环境。示例用 Bash，构建时按实际目录设置 GAME 和 BIN。正式候选要显式指定与目标服匹配的签名原版包及其验签公钥。省略这两个参数可测试本地默认卡包，产物指纹可能不同。
@@ -18,8 +26,9 @@ set -e
 GAME=../Garden-of-Thorn
 (cd "$GAME" && cargo build --release --locked -p gtn-server --features lab)
 BIN="$GAME/target/release/gtn-server"
-A=(--game "$GAME" --engine "$BIN" --workers 2 --batch 32)
-# A+=(--vanilla "/pack/Vanilla Cards.gtnmod" --public-key /pack/public.pem)
+ENGINE=(--game "$GAME" --engine "$BIN")
+# ENGINE+=(--vanilla "/pack/Vanilla Cards.gtnmod" --public-key /pack/public.pem)
+A=("${ENGINE[@]}" --workers 2 --batch 32)
 mkdir -p runs
 python -m gtn_ai.p3.arena "${A[@]}" --pairs 100 --seed 72001 --policy-b random-draft
 python -m gtn_ai.p3.arena "${A[@]}" --games 800 --seed 101 --output runs/open.jsonl.gz
@@ -32,6 +41,29 @@ python -m gtn_ai.p3.probe --cache runs/open --device cpu
 `random-draft` 均匀随机选择事件、牌，不刷新，不换牌，子选择使用首项。可以选用 `v24:/path/model.onnx` 和 `v24-random:/path/model.onnx` 做第二组对照，需要对应权重和外部数据。这两项仅在战斗中调用旧模型，扩展多选均由 Rust 初始策略处理。适用于隔离开局的影响，无法完全复刻老服务的超时与子选择。搭配 `--pairs` 和 `--shared-opening` 时，双方都用同一套初始策略开局，由各自的模型接管战斗。为防止把混合策略当作单模型样本，该模式只输出评估统计。
 
 ## 持续改进
+
+### 配对试验与训练
+
+当模型很少尝试其他动作时，用同一种子、座位、对手和后续策略跑两局。实验局在抽中的决策点改选另一个合法动作，其余时刻仍交给原来的策略。记录两局的得分差，平局按半分计。若到达决策点时双方局面不一致，整批报错。后续局面可以因这一步不同而改变。
+
+```bash
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage draft --seed 500001 --trials 3072 \
+  --policy-a runs/seed.pt --policy-b baseline --output runs/draft-fixed.jsonl.gz
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage draft --seed 504001 --trials 3072 \
+  --policy-a runs/seed.pt --policy-b runs/seed.pt --output runs/draft-mirror.jsonl.gz
+python -m gtn_ai.p3.improve runs/draft-{fixed,mirror}.jsonl.gz \
+  --init runs/seed.pt --cache runs/open --output runs/draft.pt
+python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --candidate runs/draft.pt \
+  --dir runs/draft-screen --pairs 200 --seed 508001
+python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --candidate runs/draft.pt \
+  --dir runs/draft-retest --pairs 500 --seed 510001
+```
+
+每次聚焦一类决策。可选开局事件 `opening`、组牌 `draft`、事件子选择 `edit`、换牌 `mulligan`、战斗 `battle`。每个种子跑两局。若对局在目标决策前结束，不会虚构标签。`improve` 用岭回归估计改选后的得分变化，扣除不确定性后仍有收益才更新目标。可用 `--context` 加入原网络提取的局面与动作交互特征。训练时在旧局面上同时约束原策略分布和价值输出，减少其他环节的退化。额外的回归模型只在训练时使用。
+
+初筛和复测都通过再换起点，下一轮从新起点重新生成对照。轮换固定对手、最新策略和较强的历史版本。用未参与选择的种子复测，并检查与旧版本之间是否相互克制。连续失败要换实验方向。不要反复用同一组胜负挑参数再把它当成最终成绩。
+
+### PPO 自我对局
 
 ```bash
 python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --dir runs/league \

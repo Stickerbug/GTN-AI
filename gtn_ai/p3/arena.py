@@ -18,7 +18,8 @@ from pathlib import Path
 
 
 @contextmanager
-def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None):
+def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
+           *, require_full=False):
     # Do not pass database paths, service configuration, or signing secrets.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
     env.update(GTN_INSTANCE="dev", TOKIO_WORKER_THREADS="1")
@@ -35,6 +36,8 @@ def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Pa
             info = json.loads(hello)
             if info["protocol"] != 1:
                 raise ValueError("unknown arena protocol")
+            if require_full and not info.get("full_view"):
+                raise ValueError("this engine lacks the Phelren opponent view")
             yield proc, info["loadout"]["ruleset_fingerprint"]
         finally:
             proc.stdin.close()
@@ -57,6 +60,9 @@ class Episode:
 
     def side(self, row):
         return row["seat"] ^ self.swapped
+
+    def start(self, view):
+        return {"seed": self.seed, "full_view": {"none": 0, "a": 1 << self.swapped, "both": 3}[view]}
 
     def record(self, row, policy, index, logp, value, keep):
         actor = self.side(row)
@@ -119,14 +125,19 @@ def report(scores, actions, engines, fingerprint, decisions, elapsed, errors):
     return result
 
 
-def run(args):
+def run(args, *, jobs=None):
     start = time.monotonic()
     n = args.games or args.pairs
-    jobs = (Episode(seed, side) for seed in range(args.seed, args.seed + n)
-            for side in ((seed % 2,) if args.games else (0, 1)))
+    if jobs is None:
+        jobs = (Episode(seed, side) for seed in range(args.seed, args.seed + n)
+                for side in ((seed % 2,) if args.games else (0, 1)))
     size = min(args.batch, n if args.games else n * 2)
     episodes = [next(jobs) for _ in range(size)]
-    commands = [{"seed": ep.seed} for ep in episodes]
+    view = args.view
+    if args.output and view == "both":
+        raise ValueError("two privileged seats are for matched evaluation only")
+    commands = [ep.start(view) for ep in episodes]
+    record = [args.output is not None, args.output is not None and view != "a"]
     counts = [Counter(), Counter()]
     scores = defaultdict(list)
     decisions = 0
@@ -140,7 +151,8 @@ def run(args):
     with ExitStack() as stack:
         workers = []
         for _ in range(min(args.workers, size)):
-            proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key))
+            proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key,
+                                                  require_full=view != "none"))
             if workers and fp != fingerprint:
                 raise ValueError("inconsistent game versions")
             fingerprint = fp
@@ -197,7 +209,7 @@ def run(args):
                             counts[side][action] += count
                     episodes[i] = next(jobs, None)
                     if episodes[i]:
-                        commands[i] = {"seed": episodes[i].seed}
+                        commands[i] = episodes[i].start(view)
                     continue
                 decisions += 1
                 side = ep.side(row)
@@ -215,7 +227,7 @@ def run(args):
                             pick = legacy[name.split(":", 1)[1]].pick(row)
                     elif name == "random-draft" or name.startswith("v24-random:"):
                         pick, logp = random_opening(row, ep.rng[side], default)
-                    commands[i] = ep.record(row, identities[side], pick, logp, 0., stream is not None)
+                    commands[i] = ep.record(row, identities[side], pick, logp, 0., record[side])
             for name, slots in predict.items():
                 predictions = models[name].predict([batch[i] for i in slots])
                 for i, (logits, value) in zip(slots, predictions, strict=True):
@@ -224,9 +236,9 @@ def run(args):
                     if len(logits) != len(row["legal_actions"]) or not math.isfinite(value):
                         raise ValueError("invalid model output")
                     index, logp = choose(logits, ep.rng[side], samples[side])
-                    commands[i] = ep.record(row, identities[side], index, logp, value, stream is not None)
+                    commands[i] = ep.record(row, identities[side], index, logp, value, record[side])
     result = report(scores, counts, identities, fingerprint, decisions, time.monotonic() - start, errors)
-    result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening)
+    result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
     return result
 
 
@@ -242,6 +254,8 @@ def main():
         parser.add_argument("--sample-" + side, action="store_true", help="sample PPO actions")
     parser.add_argument("--shared-opening", action="store_true",
                         help="evaluate only battle play, both sides draft and mulligan with baseline")
+    parser.add_argument("--view", choices=("a", "both", "none"), default="a",
+                        help="which policy sees the opponent's cards; both is evaluation-only")
     count = parser.add_mutually_exclusive_group()
     count.add_argument("--pairs", type=int, default=10, help="paired games per seed with seats swapped")
     count.add_argument("--games", type=int, help="single games, distinct seeds for training")

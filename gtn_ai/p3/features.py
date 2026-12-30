@@ -1,4 +1,4 @@
-"""Policy input only: never read a trajectory label, seat-private engine state or RNG."""
+"""Encode the server's policy projection, never training labels or RNG."""
 from __future__ import annotations
 
 import json
@@ -58,6 +58,11 @@ def event_features(event):
         yield from numbers("deck", deck)
 
 
+def opponent_view(obs):
+    enemy = obs["opponent"]
+    return "full" if "draft_picks" in enemy or "hand" in enemy else "public"
+
+
 def state_features(obs):
     seat, me = obs["seat"], obs["self"]
     yield token("phase", obs["phase"]), 1
@@ -72,6 +77,21 @@ def state_features(obs):
     opponent = obs.get("opponent", {})
     if opponent.get("opening_event"):
         yield token("opp.opening", opponent["opening_event"]["id"]), 1
+    if opponent_view(obs) == "full":
+        for event in opponent.get("opening_event_options", ()):
+            yield token("opp.offer", event["id"]), 1
+        for card in opponent.get("draft_options", ()):
+            yield token("opp.draft_offer", card["def_id"]), 1
+        for zone in ("deck", "discard", "exile"):
+            for index, card in enumerate(opponent.get(zone + "_ordered", ())):
+                yield token("opponent." + zone, card["def_id"]), 1
+                if zone == "deck":
+                    # Rust draws index zero first. Retain order beyond the next draw too.
+                    yield token("opp.draw", card["def_id"]), 1 / (1 + index)
+        for card in opponent.get("hand", ()):
+            for flag in card.get("flags", ()):
+                yield token("opp.flag", flag), 1
+            yield from numbers("opp.hand", {k:v for k,v in card.items() if k != "slot"})
     sub = me.get("sub_choice") or {}
     if sub:
         yield token("sub", sub["mode"]), 1
@@ -89,9 +109,10 @@ def state_features(obs):
                 count = item.get("count", 1)
                 yield token(f"{side}.{zone}", card.get("def_id")), count
                 if zone in ("hand", "draft_picks"):
-                    yield token(zone, card.get("card_type")), count
+                    prefix = zone if side == "self" else f"opp.{zone}"
+                    yield token(prefix, card.get("card_type")), count
                     for resource in ("cost_e", "cost_m"):
-                        yield token(f"{zone}.{resource}", card.get(resource)), count
+                        yield token(f"{prefix}.{resource}", card.get(resource)), count
                 if zone == "equipment":
                     yield token(side + ".effect_self", item.get("effect_target") == seat), 1
                     yield from numbers(side + ".gear", {k: item.get(k) for k in ("uses_this_turn", "armor")})

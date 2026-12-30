@@ -52,6 +52,7 @@ def make_handler(service: DecisionService):
                     "api_version": SERVICE_API_VERSION,
                     "model": str(service.policy.name),
                     "pregame": bool(getattr(service.policy, "pregame", False)),
+                    "opponent_view": getattr(service.policy, "opponent_view", "public"),
                     "ruleset_fingerprint": str(
                         getattr(service.policy, "ruleset_fingerprint", "") or ""
                     ),

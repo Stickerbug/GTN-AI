@@ -1,0 +1,116 @@
+"""Offline paired interventions. Change one move, then resume both frozen policies."""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import random
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+from .arena import Episode, run
+from .features import opponent_view
+
+
+def stage(row):
+    obs = row["observation"]
+    if obs["round"]:
+        return "battle"
+    kind = row["legal_actions"][0]["kind"]
+    return {"select_opening_event": "opening", "draft_pick": "draft",
+            "mulligan_submit": "mulligan"}.get(kind, "edit")
+
+
+class Trial(Episode):
+    """A pair uses the same seed, same seats and same policies, unlike a match evaluation."""
+
+    def __init__(self, seed, phase, arm, pair, emit):
+        super().__init__(seed, seed % 2)
+        self.phase, self.arm, self.pair, self.emit = phase, arm, pair, emit
+        self.probe = random.Random(f"intervention/{phase}/{seed}")
+        self.skip = None
+        self.changed = False
+
+    def record(self, row, policy, index, logp, value, keep):
+        if not self.changed and self.side(row) == 0 and stage(row) == self.phase:
+            if self.skip is None:
+                # Sample a depth before observing any later menu or the result.
+                if self.phase == "draft":
+                    self.skip = self.probe.randrange(max(1, row["observation"]["self"]["draft_target"]))
+                elif self.phase == "battle":
+                    self.skip = int(self.probe.expovariate(1 / 9))
+                else:
+                    self.skip = 0
+            if self.skip:
+                self.skip -= 1
+            else:
+                if opponent_view(row["observation"]) != "full":
+                    raise ValueError("trial seat does not have the requested opponent view")
+                alt = self.probe.randrange(len(row["legal_actions"]) - 1)
+                alt += int(alt >= index)
+                sample = dict(row, seed=self.seed, stage=self.phase, policy=policy, original=index, other=alt)
+                if self.pair.setdefault("sample", sample) != sample:
+                    raise ValueError(f"paired decision mismatch for {self.seed}")
+                if self.arm:
+                    index = alt
+                self.changed = True
+        return super().record(row, policy, index, logp, value, False)
+
+    def finish(self, winner, stream):
+        score = super().finish(winner, stream)
+        self.pair[self.arm] = (self.changed, score)
+        if 1 - self.arm in self.pair:
+            if self.pair[0][0] != self.pair[1][0]:
+                raise ValueError(f"paired trial diverged before the intervention for {self.seed}")
+            if self.changed:
+                self.emit(dict(self.pair["sample"], control=self.pair[0][1], treatment=self.pair[1][1]))
+        return score
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for name in ("game", "engine", "vanilla", "public-key"):
+        cli.add_argument("--" + name, type=Path, required=name in ("game", "engine"))
+    cli.add_argument("--policy-a", default="baseline")
+    cli.add_argument("--policy-b", default="baseline")
+    cli.add_argument("--seed", type=int, required=True)
+    cli.add_argument("--trials", type=int, required=True)
+    cli.add_argument("--stage", choices=("opening", "draft", "mulligan", "edit", "battle"), required=True)
+    cli.add_argument("--output", required=True, type=Path)
+    args = cli.parse_args()
+    if args.trials < 1 or not 0 <= args.seed <= 2**64 - args.trials:
+        cli.error("invalid seed range")
+    counts = Counter()
+
+    def emit(row):
+        counts["compared"] += 1
+        counts["changed_result"] += int(row["treatment"] != row["control"])
+        out.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    def twins():
+        for seed in range(args.seed, args.seed + args.trials):
+            pair = {}
+            for arm in (0, 1):
+                yield Trial(seed, args.stage, arm, pair, emit)
+
+    if args.output.exists():
+        cli.error("use a new output path")
+    cfg = argparse.Namespace(**vars(args))
+    cfg.output, cfg.games, cfg.workers, cfg.batch = None, 2 * args.trials, 1, 64
+    cfg.view, cfg.sample_a, cfg.sample_b, cfg.device = "a", False, False, "cpu"
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as work:
+        archive = Path(work) / "trials.gz"
+        with gzip.open(archive, "xt", encoding="utf-8", compresslevel=2) as out:
+            report = run(cfg, jobs=twins())
+        if report["errors"] or report["games"] != 2 * args.trials:
+            raise RuntimeError(f"discard incomplete trials: {report['errors'][:3]}")
+        args.output.hardlink_to(archive)
+    print(json.dumps(dict(counts, games=report["games"], stage=args.stage, seed=args.seed,
+                          next_seed=args.seed + args.trials, policies=report["policies"],
+                          fingerprint=report["fingerprint"])))
+
+
+if __name__ == "__main__":
+    main()

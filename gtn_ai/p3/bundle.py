@@ -24,7 +24,8 @@ def main():
         parser.error("rebuild stale cache before packaging")
     policy = load_policy(args.init) if args.init else None
     if info["source"] != (policy.digest if policy else "baseline") or (
-            policy and policy.fingerprint != info["fingerprint"]):
+            policy and (policy.fingerprint != info["fingerprint"] or
+                        policy.opponent_view != info.get("opponent_view", "public"))):
         parser.error("cache and sampling policy mismatch")
     files = {"cache/manifest.json": manifest}
     for i in range(info["shards"]):
@@ -39,7 +40,7 @@ def main():
     objective = "--objective ppo --init init.pt" if policy else "--objective imitate"
     readme = f"""# Phelren 3 离线训练
 
-本包有 {info['seeds']} 个种子、{info['count']} 次决策。规则指纹为 `{info['fingerprint']}`。
+本包有 {info['seeds']} 个种子、{info['count']} 次决策。对方信息范围为 `{info.get('opponent_view','public')}`。规则指纹为 `{info['fingerprint']}`。
 只含训练所需的张量、代码和必要的采样权重。无需游戏进程、联网或账号。
 解压至可写目录，使用 Python 3.10+、NumPy 和设备配套的 PyTorch。保留平台提供的驱动与 PyTorch。
 

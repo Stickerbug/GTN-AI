@@ -1,9 +1,9 @@
-"""Single-seat inference with the same public features. The runtime needs no torch."""
+"""Single-seat inference with the same policy features. The runtime needs no torch."""
 from __future__ import annotations
 
 import numpy as np
 
-from .features import FORMAT, action_features, rules, state_features
+from .features import FORMAT, action_features, opponent_view, rules, state_features
 
 
 def inputs(row):
@@ -32,9 +32,12 @@ class OnnxPolicy:
         if meta.get("format") != FORMAT or not meta.get("ruleset_fingerprint"):
             raise ValueError("not a versioned Phelren 3 model")
         self.ruleset_fingerprint = meta["ruleset_fingerprint"]
+        self.opponent_view = meta.get("opponent_view", "public")
         self.name = "phelren-3-" + meta["digest"][:12]
 
     def scores(self, row):
+        if opponent_view(row["observation"]) != self.opponent_view:
+            raise ValueError("observation does not match the policy's opponent view")
         if rules(row) != self.ruleset_fingerprint:
             raise ValueError("policy was trained on a different ruleset")
         logits, value = self.session.run(["logits", "value"], inputs(row))

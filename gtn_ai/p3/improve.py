@@ -1,0 +1,159 @@
+"""Fit action preferences to paired game outcomes, then distill into the existing policy."""
+from __future__ import annotations
+
+import argparse
+import copy
+import gzip
+import json
+import random
+from pathlib import Path
+
+import torch
+from torch.nn import functional as F
+
+from .features import FORMAT, action_features, opponent_view, rules
+from .model import batch, digest_of, encode, load_policy
+from .train import batches, save_epoch
+from .trials import stage
+
+
+def read_trials(paths, policy):
+    seen = set()
+    focus = None
+    for path in paths:
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            for row in map(json.loads, stream):
+                focus = focus or row["stage"]
+                if (row["seed"] in seen or stage(row) != focus or row["stage"] != focus
+                        or rules(row) != policy.fingerprint or opponent_view(row["observation"]) != "full"
+                        or row["original"] == row["other"]
+                        or not {row["control"], row["treatment"]} <= {0, 0.5, 1}):
+                    raise ValueError("duplicate seed, incompatible trial or mixed stages")
+                seen.add(row["seed"])
+                yield row
+
+
+def fit(rows, ridge, extra):
+    # Each observation contributes one within-position difference, including
+    # ties. Shared traits shrink noisy estimates for rarely offered cards.
+    columns = {}
+    positions, keys, values, offsets = [], [], [], [0]
+    for row in rows:
+        for j, action in enumerate(row["legal_actions"]):
+            for key, val in action_features(row["observation"], action):
+                if val:
+                    positions.append(offsets[-1] + j)
+                    keys.append(columns.setdefault(key, len(columns)))
+                    values.append(val)
+        offsets.append(offsets[-1] + len(row["legal_actions"]))
+    x = torch.zeros(offsets[-1], len(columns))
+    x.index_put_((torch.tensor(positions), torch.tensor(keys)), torch.tensor(values, dtype=x.dtype),
+                 accumulate=True)
+    x.clamp_(-1, 1)
+    if extra:
+        x = torch.cat((x, torch.cat(extra)), dim=1)
+
+    def index(key):
+        return [offset + row[key] for offset, row in zip(offsets, rows)]
+    features = x[index("other")] - x[index("original")]
+    outcome = torch.tensor([row["treatment"] - row["control"] for row in rows])
+    # A linear response model for *changes* in game score. It runs only in training.
+    gram = features.T @ features
+    gram.diagonal().add_(ridge)
+    inverse = torch.linalg.inv(gram)
+    coef = inverse @ (features.T @ outcome)
+    noise = (outcome - features @ coef).square().mean()
+    return x, offsets, coef, inverse * noise
+
+
+@torch.no_grad()
+def targets(rows, data, net, args):
+    # Optional interaction terms use the incumbent's frozen representation
+    # of this actual position, including opponent hand and deck information.
+    reference, extra = [], []
+    for ids in torch.arange(len(rows)).split(args.batch_size):
+        keys, offsets, weights, states, actions, valid = batch(data, "cpu", ids)
+        features = net.emb(keys, offsets, per_sample_weights=weights)
+        x, _ = net.representations(features, states, actions, valid)
+        scores = net.score(x).squeeze(-1).masked_fill(~valid, -1e9)
+        reference.extend(scores.argmax(1).tolist())
+        if args.context:
+            extra.append(x[valid].tanh())
+    x, offsets, coef, cov = fit(rows, args.ridge, extra)
+    labels = []
+    changed = 0
+    for i, old in enumerate(reference):
+        delta = x[offsets[i]:offsets[i + 1]] - x[offsets[i] + old]
+        error = ((delta @ cov) * delta).sum(1).clamp_min(0).sqrt()
+        gain = delta @ coef - args.caution * error
+        best = int(gain.argmax()) if gain.max() > 0 else old
+        changed += int(best != old)
+        labels.append(best)
+    if not changed:
+        raise ValueError("no supported changes in the paired evidence")
+    return torch.tensor(labels), changed
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("trials", nargs="+", type=Path)
+    p.add_argument("--init", required=True, type=Path)
+    p.add_argument("--cache", required=True, type=Path, help="rehearsal positions from the same ruleset")
+    p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--epochs", type=int, default=6)
+    p.add_argument("--lr", type=float, default=.001)
+    p.add_argument("--ridge", type=float, default=12)
+    p.add_argument("--caution", type=float, default=1.)
+    p.add_argument("--context", action="store_true", help="condition action effects on the current position")
+    args = p.parse_args()
+    if args.output.exists() or min(args.epochs, args.lr, args.ridge) <= 0 or args.caution < 0:
+        p.error("use a new output path and positive training parameters")
+    args.batch_size, args.device = 128, "cpu"
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
+    policy = load_policy(args.init)
+    info = json.loads((args.cache / "manifest.json").read_text())
+    if (info["fingerprint"] != policy.fingerprint or info.get("opponent_view") != "full"
+            or policy.opponent_view != "full"):
+        p.error("expected a full-view policy and matching rehearsal data")
+    rows = list(read_trials(args.trials, policy))
+    if not rows:
+        p.error("no matched decisions")
+    data = encode(rows)
+    labels, changed = targets(rows, data, policy.net, args)
+    summary = dict(stage=stage(rows[0]), trials=len(rows), revised=changed, context=args.context,
+                   outcome_changes=sum(r["control"] != r["treatment"] for r in rows))
+    print(json.dumps(summary), flush=True)
+    net = copy.deepcopy(policy.net).train()
+    optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr)
+    # Rehearse old decisions on unrelated positions to limit forgetting.
+    def replay():
+        while True:
+            for inputs, _, _ in batches(args, info, rng, "train"):
+                with torch.no_grad():
+                    scores, values = policy.net(*inputs)
+                yield inputs, scores, values
+    memory = replay()
+    for _ in range(args.epochs):
+        for ids in torch.randperm(len(rows)).split(args.batch_size):
+            inputs, scores, values = next(memory)
+            old, value = net(*inputs)
+            retain = F.kl_div((old / 2).log_softmax(-1), (scores / 2).softmax(-1), reduction="batchmean")
+            current, _ = net(*batch(data, "cpu", ids))
+            loss = F.cross_entropy(current, labels[ids]) + 4 * retain + F.mse_loss(value, values)
+            if not torch.isfinite(loss):
+                raise ValueError("nonfinite update")
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
+            optimizer.step()
+    weights = net.state_dict()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    save_epoch(args.output, dict(weights=weights, digest=digest_of(weights), parent=policy.digest,
+                                format=FORMAT, fingerprint=policy.fingerprint, epoch=1,
+                                objective="paired", opponent_view="full", train=summary))
+
+
+if __name__ == "__main__":
+    main()
