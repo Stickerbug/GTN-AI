@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
 from pathlib import Path
 
@@ -11,7 +10,7 @@ import onnx
 import torch
 
 from .features import FORMAT, greedy_index
-from .model import load_policy
+from .model import StagedPolicy, load_policy
 from .runtime import OnnxPolicy, inputs
 from .train import episodes
 
@@ -61,23 +60,19 @@ def export(policy, rows, output, opening=None):
     model = trace(policy, rows[0])
     meta = dict(format=FORMAT, ruleset_fingerprint=policy.fingerprint,
                 opponent_view=policy.opponent_view, digest=policy.digest)
-    reference = policy.predict(rows)
+    predictor = policy
     if opening:
-        if opening.fingerprint != policy.fingerprint or opening.opponent_view != policy.opponent_view:
-            raise ValueError("opening and battle models must have the same rules and view")
+        predictor = StagedPolicy(opening, policy)
         ids = [i for i, row in enumerate(rows) if row["observation"]["round"] == 0]
         if not 0 < len(ids) < len(rows):
             raise ValueError("verification needs both opening and battle decisions")
         route_opening(model, trace(opening, rows[ids[0]]))
-        for i, pred in zip(ids, opening.predict([rows[i] for i in ids]), strict=True):
-            reference[i] = pred
-        digest = hashlib.sha256((opening.digest + policy.digest).encode()).hexdigest()
-        meta.update(opening_digest=opening.digest, battle_digest=policy.digest, digest=digest)
+        meta.update(opening_digest=opening.digest, battle_digest=policy.digest, digest=predictor.digest)
     onnx.helper.set_model_props(model, meta)
     onnx.checker.check_model(model)
     blob = model.SerializeToString()
     cpu = OnnxPolicy(blob)
-    for row, (logits, value) in zip(rows, reference, strict=True):
+    for row, (logits, value) in zip(rows, predictor.predict(rows), strict=True):
         actual, head = cpu.scores(row)
         np.testing.assert_allclose(actual, logits, rtol=2e-5, atol=2e-5)
         np.testing.assert_allclose(head, value, rtol=2e-5, atol=2e-5)

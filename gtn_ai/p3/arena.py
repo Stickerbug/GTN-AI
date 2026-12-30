@@ -160,6 +160,8 @@ def run(args, *, jobs=None):
             fingerprint = fp
             workers.append(proc)
         for name, sample in zip(names, samples):
+            if sample and "|" in name:
+                raise ValueError("sample from an individual checkpoint for PPO")
             if name.startswith(("v24:", "v24-random:")):
                 if sample:
                     raise ValueError("V24 can only be used as a fixed opponent")
@@ -180,8 +182,14 @@ def run(args, *, jobs=None):
                         raise ValueError("ONNX and arena rules differ")
                     models[name] = model
             elif name not in models:
-                from .model import load_policy
-                model = load_policy(name, device=args.device)
+                from .model import StagedPolicy, load_policy
+                if "|" in name:
+                    parts = name.split("|")
+                    if len(parts) != 2 or not all(parts):
+                        raise ValueError("expected opening.pt|battle.pt")
+                    model = StagedPolicy(*(load_policy(p, device=args.device) for p in parts))
+                else:
+                    model = load_policy(name, device=args.device)
                 if model.fingerprint != fingerprint:
                     raise ValueError(f"{name}: model and arena rules differ")
                 models[name] = model
@@ -261,7 +269,7 @@ def main():
     parser.add_argument("--public-key", type=Path, help="require pack signatures using this public key")
     for side in ("a", "b"):
         parser.add_argument("--policy-" + side, default="baseline",
-                            help="baseline, random-draft, v24:ONNX, v24-random:ONNX, p3-onnx:ONNX or P3 .pt")
+                            help="baseline, random-draft, v24:ONNX, v24-random:ONNX, p3-onnx:ONNX, P3 .pt or opening.pt|battle.pt")
         parser.add_argument("--sample-" + side, action="store_true", help="sample PPO actions")
     parser.add_argument("--shared-opening", action="store_true",
                         help="evaluate only battle play, both sides draft and mulligan with baseline")

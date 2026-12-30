@@ -15,19 +15,28 @@ from .arena import run
 from .trials import STAGES, collect
 
 
+def lineup(args, checkpoint):
+    if args.fixed_opening:
+        return f"{args.fixed_opening}|{checkpoint}"
+    if args.fixed_battle:
+        return f"{checkpoint}|{args.fixed_battle}"
+    return str(checkpoint)
+
+
 def paired_candidate(args, best, prior, stage, start, path):
     from . import improve
 
     # All opponents only see public information during training.
-    rivals = [args.anchor, prior] if prior else [args.anchor]
+    policy = lineup(args, best)
+    rivals = [args.anchor, lineup(args, prior)] if prior else [args.anchor]
     fixed = args.trials // (2 * len(rivals))
-    opponents = [(best, args.trials - fixed * len(rivals))] + [(r, fixed) for r in rivals]
+    opponents = [(policy, args.trials - fixed * len(rivals))] + [(r, fixed) for r in rivals]
     files = []
     for i, (rival, count) in enumerate(opponents):
         output = path / f"trial-{i}.jsonl.gz"
         cfg = argparse.Namespace(game=args.game, engine=args.engine, vanilla=args.vanilla,
                                  public_key=args.public_key, output=output, stage=stage, trials=count,
-                                 seed=start, policy_a=str(best), policy_b=str(rival))
+                                 seed=start, policy_a=policy, policy_b=str(rival))
         report = collect(cfg)
         (path / f"trial-{i}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         start = report["next_seed"]
@@ -55,6 +64,9 @@ def main():
     p.add_argument("--vanilla", type=Path)
     p.add_argument("--public-key", type=Path)
     p.add_argument("--init", type=Path, required=True)
+    fixed = p.add_mutually_exclusive_group()
+    fixed.add_argument("--fixed-opening", type=Path, help="keep this opening policy when improving battle")
+    fixed.add_argument("--fixed-battle", type=Path, help="keep this battle policy when improving round zero")
     p.add_argument("--candidate", type=Path, help="evaluate an existing checkpoint without sampling or training")
     p.add_argument("--dir", type=Path, required=True)
     p.add_argument("--device", default="cpu", help="optimizer device (arena defaults to CPU)")
@@ -77,6 +89,16 @@ def main():
     initial = torch.load(best, map_location="meta", weights_only=True)
     full = initial.get("opponent_view") == "full"
     a.engine = a.engine or a.game / "target/release/gtn-server"
+    partner = a.fixed_opening or a.fixed_battle
+    if partner:
+        if not a.candidate and not a.stages:
+            p.error("fixed partners require --stages or --candidate")
+        if any((s == "battle") != bool(a.fixed_opening) for s in a.stages or ()):
+            p.error("cannot update a stage that is fixed")
+        meta = torch.load(partner, map_location="meta", weights_only=True)
+        if (meta["fingerprint"] != initial["fingerprint"]
+                or meta.get("opponent_view", "public") != initial.get("opponent_view", "public")):
+            p.error("fixed policy has incompatible rules or opponent view")
     if a.stages:
         if a.candidate or not full or not a.cache or a.trials < 4 or a.device != "cpu" or a.rounds != 1:
             p.error("--stages needs a full policy, --cache, CPU and at least 4 trials; list stages in order")
@@ -125,7 +147,8 @@ def main():
                 vanilla=a.vanilla, public_key=a.public_key, device=a.arena_device,
                 seed=seed, workers=a.workers, batch=a.batch, games=games, pairs=pairs,
                 view=("both" if equal else "a") if full else "none",
-                policy_a=str(one), policy_b=str(two), sample_a=bool(games), sample_b=mirror,
+                policy_a=lineup(a, one), policy_b=lineup(a, two) if equal else str(two),
+                sample_a=bool(games), sample_b=mirror,
                 output=(path / f"{label}.jsonl.gz") if games else None)
             report = run(args)
             (path / f"{label}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -170,6 +193,8 @@ def main():
             history.append(best)
             best = candidate.resolve()
         result.update(promoted=passed, incumbent=str(best))
+        if partner:
+            result["lineup"] = lineup(a, best)
         (path / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         print(json.dumps(result), flush=True)
 

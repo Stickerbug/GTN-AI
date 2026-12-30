@@ -63,6 +63,20 @@ python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --candidate runs/draft
 
 初筛和复测都通过再换起点，下一轮从新起点重新生成对照。轮换固定对手、最新策略和较强的历史版本。用未参与选择的种子复测，并检查与旧版本之间是否相互克制。连续失败要换实验方向。不要反复用同一组胜负挑参数再把它当成最终成绩。
 
+### 分阶段模型
+
+已将组牌与战斗分开时，采样、筛选和复测都要使用实际搭配。第 0 回合包含开局事件、组牌、事件子选择和换牌。之后由战斗模型接管。下例固定战斗策略，只练组牌。训练战斗时交换两个文件的位置，改用 `--fixed-opening` 和 `--stages battle`。
+
+```bash
+python -m gtn_ai.p3.iterate "${A[@]}" --init runs/draft.pt --fixed-battle runs/battle.pt \
+  --cache runs/open --stages draft --trials 4096 --pairs 300 --retest-pairs 500 \
+  --dir runs/paired-draft --seed 910001
+```
+
+`--history` 在这里接收同阶段的早期权重，配对时采用相同的固定模型。`result.json` 中的 `lineup` 可直接传给 `arena` 或 `trials` 的 `--policy-a`、`--policy-b`。也可以手动指定 `"runs/draft.pt|runs/battle.pt"`，两侧都要保留引号。训练时只有 A 能看到对手手牌和牌堆，同权限对比时用 `arena --view both`。PPO 采样仍以单个训练权重为单位。
+
+若有同规则、同阶段且种子互不重复的历史样本，可在 `improve` 命令末尾加 `--evidence old-a.jsonl.gz old-b.jsonl.gz`。历史样本只参与估计改选的收益和误差，策略更新仍针对当前局面。与仅用新样本的结果分开评测，避免把对某种陪练的优势误当成普遍改进。
+
 ### 自动轮换
 
 一次给出多轮决策类型。每轮都用当前优胜模型和全新的种子做配对试验。以下命令从已通过复测的组牌模型开始，依次尝试战斗、组牌和换牌，训练及评估都在本机完成。

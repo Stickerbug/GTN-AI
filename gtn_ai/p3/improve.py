@@ -21,9 +21,9 @@ class NoImprovement(ValueError):
     """The matched decisions give no reason to fit another model."""
 
 
-def read_trials(paths, policy):
-    seen = set()
-    focus = None
+def read_trials(paths, policy, previous=()):
+    seen = {r["seed"] for r in previous}
+    focus = previous[0]["stage"] if previous else None
     for path in paths:
         with gzip.open(path, "rt", encoding="utf-8") as stream:
             for row in map(json.loads, stream):
@@ -71,22 +71,25 @@ def fit(rows, ridge, extra):
 
 
 @torch.no_grad()
-def targets(rows, data, net, args):
+def targets(rows, data, net, args, current):
     # Optional interaction terms use the incumbent's frozen representation
     # of this actual position, including opponent hand and deck information.
     reference, extra = [], []
-    for ids in torch.arange(len(rows)).split(args.batch_size):
+    for ids in torch.arange(len(rows) if args.context else current).split(args.batch_size):
         keys, offsets, weights, states, actions, valid = batch(data, "cpu", ids)
         features = net.emb(keys, offsets, per_sample_weights=weights)
         x, _ = net.representations(features, states, actions, valid)
-        scores = net.score(x).squeeze(-1).masked_fill(~valid, -1e9)
-        reference.extend(scores.argmax(1).tolist())
+        if len(reference) < current:
+            scores = net.score(x).squeeze(-1).masked_fill(~valid, -1e9)
+            reference.extend(scores.argmax(1).tolist())
         if args.context:
             extra.append(x[valid].tanh())
     x, offsets, coef, cov = fit(rows, args.ridge, extra)
     labels = []
     changed = 0
-    for i, old in enumerate(reference):
+    # Historical pairs inform the payoff estimate but their old menu
+    # distribution must not displace the current policy's decisions.
+    for i, old in enumerate(reference[:current]):
         delta = x[offsets[i]:offsets[i + 1]] - x[offsets[i] + old]
         error = ((delta @ cov) * delta).sum(1).clamp_min(0).sqrt()
         gain = delta @ coef - args.caution * error
@@ -101,6 +104,8 @@ def targets(rows, data, net, args):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trials", nargs="+", type=Path)
+    p.add_argument("--evidence", nargs="+", type=Path, default=[],
+                   help="older pairs for this stage, used only to estimate action effects")
     p.add_argument("--init", required=True, type=Path)
     p.add_argument("--cache", required=True, type=Path, help="rehearsal positions from the same ruleset")
     p.add_argument("--output", required=True, type=Path)
@@ -122,12 +127,17 @@ def main(argv=None):
             or policy.opponent_view != "full"):
         p.error("expected a full-view policy and matching rehearsal data")
     rows = list(read_trials(args.trials, policy))
-    if not rows:
+    current = len(rows)
+    if not current:
         raise NoImprovement("no matched decisions")
+    if args.evidence:
+        rows.extend(read_trials(args.evidence, policy, rows))
     data = encode(rows)
-    labels, changed = targets(rows, data, policy.net, args)
-    summary = dict(stage=stage(rows[0]), trials=len(rows), revised=changed, context=args.context,
-                   outcome_changes=sum(r["control"] != r["treatment"] for r in rows))
+    labels, changed = targets(rows, data, policy.net, args, current)
+    summary = dict(stage=stage(rows[0]), trials=current, revised=changed, context=args.context,
+                   outcome_changes=sum(r["control"] != r["treatment"] for r in rows[:current]))
+    if args.evidence:
+        summary["historical"] = len(rows) - current
     print(json.dumps(summary), flush=True)
     net = copy.deepcopy(policy.net).train()
     optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr)
@@ -140,12 +150,12 @@ def main(argv=None):
                 yield inputs, scores, values
     memory = replay()
     for _ in range(args.epochs):
-        for ids in torch.randperm(len(rows)).split(args.batch_size):
+        for ids in torch.randperm(current).split(args.batch_size):
             inputs, scores, values = next(memory)
             old, value = net(*inputs)
             retain = F.kl_div((old / 2).log_softmax(-1), (scores / 2).softmax(-1), reduction="batchmean")
-            current, _ = net(*batch(data, "cpu", ids))
-            loss = F.cross_entropy(current, labels[ids]) + 4 * retain + F.mse_loss(value, values)
+            logits, _ = net(*batch(data, "cpu", ids))
+            loss = F.cross_entropy(logits, labels[ids]) + 4 * retain + F.mse_loss(value, values)
             if not torch.isfinite(loss):
                 raise ValueError("nonfinite update")
             optimizer.zero_grad(set_to_none=True)

@@ -135,3 +135,26 @@ def load_policy(path, device="cpu"):
     net.load_state_dict(saved["weights"])
     return Policy(net.to(target), saved["fingerprint"], saved["digest"], target,
                   saved.get("opponent_view", "public"))
+
+
+class StagedPolicy:
+    """Batched equivalent of the deployed ONNX If, including its model identity."""
+    def __init__(self, opening, battle):
+        if opening.fingerprint != battle.fingerprint or opening.opponent_view != battle.opponent_view:
+            raise ValueError("opening and battle models must have the same rules and view")
+        self.fingerprint = battle.fingerprint
+        self.opponent_view = battle.opponent_view
+        self.digest = hashlib.sha256((opening.digest + battle.digest).encode()).hexdigest()
+        self.opening, self.battle = opening, battle
+
+    def predict(self, rows):
+        result = [None] * len(rows)
+        groups = ([], [])
+        for i, row in enumerate(rows):
+            groups[row["observation"]["round"] != 0].append(i)
+        for net, ids in zip((self.opening, self.battle), groups):
+            if ids:
+                values = net.predict([rows[i] for i in ids])
+                for i, prediction in zip(ids, values, strict=True):
+                    result[i] = prediction
+        return result
