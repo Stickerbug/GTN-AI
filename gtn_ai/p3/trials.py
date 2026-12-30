@@ -12,6 +12,8 @@ from pathlib import Path
 from .arena import Episode, run
 from .features import opponent_view
 
+STAGES = ("opening", "draft", "mulligan", "edit", "battle")
+
 
 def stage(row):
     obs = row["observation"]
@@ -68,19 +70,7 @@ class Trial(Episode):
         return score
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__)
-    for name in ("game", "engine", "vanilla", "public-key"):
-        cli.add_argument("--" + name, type=Path, required=name in ("game", "engine"))
-    cli.add_argument("--policy-a", default="baseline")
-    cli.add_argument("--policy-b", default="baseline")
-    cli.add_argument("--seed", type=int, required=True)
-    cli.add_argument("--trials", type=int, required=True)
-    cli.add_argument("--stage", choices=("opening", "draft", "mulligan", "edit", "battle"), required=True)
-    cli.add_argument("--output", required=True, type=Path)
-    args = cli.parse_args()
-    if args.trials < 1 or not 0 <= args.seed <= 2**64 - args.trials:
-        cli.error("invalid seed range")
+def collect(args):
     counts = Counter()
 
     def emit(row):
@@ -94,8 +84,6 @@ def main():
             for arm in (0, 1):
                 yield Trial(seed, args.stage, arm, pair, emit)
 
-    if args.output.exists():
-        cli.error("use a new output path")
     cfg = argparse.Namespace(**vars(args))
     cfg.output, cfg.games, cfg.workers, cfg.batch = None, 2 * args.trials, 1, 64
     cfg.view, cfg.sample_a, cfg.sample_b, cfg.device = "a", False, False, "cpu"
@@ -107,9 +95,27 @@ def main():
         if report["errors"] or report["games"] != 2 * args.trials:
             raise RuntimeError(f"discard incomplete trials: {report['errors'][:3]}")
         args.output.hardlink_to(archive)
-    print(json.dumps(dict(counts, games=report["games"], stage=args.stage, seed=args.seed,
-                          next_seed=args.seed + args.trials, policies=report["policies"],
-                          fingerprint=report["fingerprint"])))
+    return dict(counts, games=report["games"], stage=args.stage, seed=args.seed,
+                next_seed=args.seed + args.trials, policies=report["policies"],
+                fingerprint=report["fingerprint"])
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for name in ("game", "engine", "vanilla", "public-key"):
+        cli.add_argument("--" + name, type=Path, required=name in ("game", "engine"))
+    cli.add_argument("--policy-a", default="baseline")
+    cli.add_argument("--policy-b", default="baseline")
+    cli.add_argument("--seed", type=int, required=True)
+    cli.add_argument("--trials", type=int, required=True)
+    cli.add_argument("--stage", choices=STAGES, required=True)
+    cli.add_argument("--output", required=True, type=Path)
+    args = cli.parse_args()
+    if args.trials < 1 or not 0 <= args.seed <= 2**64 - args.trials:
+        cli.error("invalid seed range")
+    if args.output.exists():
+        cli.error("use a new output path")
+    print(json.dumps(collect(args)))
 
 
 if __name__ == "__main__":

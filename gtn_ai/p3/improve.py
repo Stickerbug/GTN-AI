@@ -17,6 +17,10 @@ from .train import batches, save_epoch
 from .trials import stage
 
 
+class NoImprovement(ValueError):
+    """The matched decisions give no reason to fit another model."""
+
+
 def read_trials(paths, policy):
     seen = set()
     focus = None
@@ -90,11 +94,11 @@ def targets(rows, data, net, args):
         changed += int(best != old)
         labels.append(best)
     if not changed:
-        raise ValueError("no supported changes in the paired evidence")
+        raise NoImprovement("no supported changes in the paired evidence")
     return torch.tensor(labels), changed
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trials", nargs="+", type=Path)
     p.add_argument("--init", required=True, type=Path)
@@ -106,7 +110,7 @@ def main():
     p.add_argument("--ridge", type=float, default=12)
     p.add_argument("--caution", type=float, default=1.)
     p.add_argument("--context", action="store_true", help="condition action effects on the current position")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.output.exists() or min(args.epochs, args.lr, args.ridge) <= 0 or args.caution < 0:
         p.error("use a new output path and positive training parameters")
     args.batch_size, args.device = 128, "cpu"
@@ -119,7 +123,7 @@ def main():
         p.error("expected a full-view policy and matching rehearsal data")
     rows = list(read_trials(args.trials, policy))
     if not rows:
-        p.error("no matched decisions")
+        raise NoImprovement("no matched decisions")
     data = encode(rows)
     labels, changed = targets(rows, data, policy.net, args)
     summary = dict(stage=stage(rows[0]), trials=len(rows), revised=changed, context=args.context,

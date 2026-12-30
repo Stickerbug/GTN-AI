@@ -6,11 +6,37 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import subprocess
 import sys
 from pathlib import Path
 
 from .arena import run
+from .trials import STAGES, collect
+
+
+def paired_candidate(args, best, prior, stage, start, path):
+    from . import improve
+
+    # All opponents only see public information during training.
+    rivals = [args.anchor, prior] if prior else [args.anchor]
+    fixed = args.trials // (2 * len(rivals))
+    opponents = [(best, args.trials - fixed * len(rivals))] + [(r, fixed) for r in rivals]
+    files = []
+    for i, (rival, count) in enumerate(opponents):
+        output = path / f"trial-{i}.jsonl.gz"
+        cfg = argparse.Namespace(game=args.game, engine=args.engine, vanilla=args.vanilla,
+                                 public_key=args.public_key, output=output, stage=stage, trials=count,
+                                 seed=start, policy_a=str(best), policy_b=str(rival))
+        report = collect(cfg)
+        (path / f"trial-{i}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        start = report["next_seed"]
+        files.append(str(output))
+    try:
+        improve.main([*files, "--init", str(best), "--cache", str(args.cache), "--context",
+                      "--output", str(path / "candidate.pt"), "--seed", str(start)])
+    except improve.NoImprovement as exc:
+        return str(exc)
 
 
 def qualifies(head, reference, control):
@@ -36,8 +62,13 @@ def main():
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--batch", type=int, default=32)
     p.add_argument("--games", type=int, default=512, help="per iteration, half mirror, half vs anchor")
+    p.add_argument("--stages", nargs="+", choices=STAGES, help="one paired intervention round per stage")
+    p.add_argument("--cache", type=Path, help="full-view rehearsal cache for --stages")
+    p.add_argument("--trials", type=int, default=4096, help="trial pairs per stage")
+    p.add_argument("--retest-pairs", type=int, help="fresh pairs to confirm a promotion (500 for --stages)")
     p.add_argument("--pairs", type=int, default=100, help="per evaluation; below 100 disables promotion")
     p.add_argument("--anchor", default="baseline", help="fixed opponent, e.g. v24:/path/to/model.onnx")
+    p.add_argument("--history", type=Path, action="append", default=[], help="earlier champions for retests")
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
@@ -45,6 +76,24 @@ def main():
     import torch
     initial = torch.load(best, map_location="meta", weights_only=True)
     full = initial.get("opponent_view") == "full"
+    a.engine = a.engine or a.game / "target/release/gtn-server"
+    if a.stages:
+        if a.candidate or not full or not a.cache or a.trials < 4 or a.device != "cpu" or a.rounds != 1:
+            p.error("--stages needs a full policy, --cache, CPU and at least 4 trials; list stages in order")
+        info = json.loads((a.cache / "manifest.json").read_text())
+        if info.get("opponent_view") != "full" or info["fingerprint"] != initial["fingerprint"]:
+            p.error("rehearsal cache does not match the policy")
+        a.rounds = len(a.stages)
+    history = list(dict.fromkeys(path.resolve(strict=True) for path in a.history))
+    for old in history:
+        meta = torch.load(old, map_location="meta", weights_only=True)
+        if (meta["fingerprint"] != initial["fingerprint"] or meta["digest"] == initial["digest"]
+                or meta.get("opponent_view", "public") != initial.get("opponent_view", "public")):
+            p.error("history must contain different policies with the same rules and view")
+    if a.retest_pairs is None:
+        a.retest_pairs = 500 if a.stages or history else 0
+    if (a.stages or history or a.retest_pairs) and a.retest_pairs < 100:
+        p.error("a confirmation requires at least 100 fresh pairs")
     if a.candidate:
         if a.rounds != 1:
             p.error("a supplied candidate can only be evaluated once per run")
@@ -55,9 +104,9 @@ def main():
             p.error("head-to-head evaluation needs matching opponent views")
         if saved.get("parent") is not None and saved["parent"] != initial["digest"]:
             p.error("candidate was trained from a different checkpoint")
-    training_games = 0 if a.candidate else a.games
-    stride = training_games + 2 * a.pairs
-    if not ((a.candidate or a.games >= 4) and 0 < a.pairs and a.rounds > 0 and 1 <= a.batch <= 256
+    train_seeds = a.trials if a.stages else (0 if a.candidate else a.games)
+    stride = train_seeds + 2 * (a.pairs + a.retest_pairs)
+    if not ((a.candidate or train_seeds >= 4) and 0 < a.pairs and a.rounds > 0 and 1 <= a.batch <= 256
             and 1 <= a.workers <= 64 and 0 <= a.seed and a.seed + stride * a.rounds <= 2**64):
         p.error("invalid game, batch or seed range")
     a.dir.mkdir(parents=True, exist_ok=False)
@@ -65,13 +114,17 @@ def main():
         path = a.dir / f"{n:03d}"
         path.mkdir()
         start = a.seed + n * stride
+        prior = random.Random(start).choice(history) if history else None
+        result = dict(round=n, parent=str(best), next_seed=start + stride)
+        if prior:
+            result["prior"] = str(prior)
 
-        def play(label, one, two, seed, games=None, mirror=False):
+        def play(label, one, two, seed, games=None, mirror=False, *, pairs=a.pairs, equal=False):
             args = argparse.Namespace(
-                game=a.game, engine=a.engine or a.game / "target/release/gtn-server",
+                game=a.game, engine=a.engine,
                 vanilla=a.vanilla, public_key=a.public_key, device=a.arena_device,
-                seed=seed, workers=a.workers, batch=a.batch, games=games, pairs=a.pairs,
-                view=("both" if label == "head" else "a") if full else "none",
+                seed=seed, workers=a.workers, batch=a.batch, games=games, pairs=pairs,
+                view=("both" if equal else "a") if full else "none",
                 policy_a=str(one), policy_b=str(two), sample_a=bool(games), sample_b=mirror,
                 output=(path / f"{label}.jsonl.gz") if games else None)
             report = run(args)
@@ -81,23 +134,42 @@ def main():
             return report
 
         candidate = a.candidate or path / "candidate.pt"
-        if training_games:
-            half = training_games // 2
+        if a.stages:
+            result["stage"] = a.stages[n]
+            reason = paired_candidate(a, best, prior, a.stages[n], start, path)
+            if reason:
+                result["skipped"] = reason
+        elif train_seeds:
+            half = train_seeds // 2
             play("mirror", best, best, start, half, mirror=True)
-            play("mixed", best, a.anchor, start + half, training_games - half)
+            play("mixed", best, a.anchor, start + half, train_seeds - half)
             subprocess.run([sys.executable, "-m", "gtn_ai.p3.train", str(path / "mirror.jsonl.gz"),
                             str(path / "mixed.jsonl.gz"), "--cache", str(path / "cache"),
                             "--objective", "ppo", "--init", str(best), "--output", str(candidate),
                             "--device", a.device, "--seed", str(start)], check=True)
-        held = start + training_games
-        head = play("head", candidate, best, held)
-        anchor = play("anchor", candidate, a.anchor, held + a.pairs)
-        control = play("control", best, a.anchor, held + a.pairs)
-        passed = qualifies(head, anchor, control)
+        def screen(prefix, held, pairs):
+            head = play(prefix + "head", candidate, best, held, pairs=pairs, equal=True)
+            anchor = play(prefix + "anchor", candidate, a.anchor, held + pairs, pairs=pairs)
+            control = play(prefix + "control", best, a.anchor, held + pairs, pairs=pairs)
+            result.update({prefix + k: r["score"] for k, r in
+                           (("score", head), ("anchor", anchor), ("control", control))})
+            return qualifies(head, anchor, control)
+
+        held = start + train_seeds
+        passed = "skipped" not in result and screen("", held, a.pairs)
+        if passed and a.retest_pairs:
+            held += 2 * a.pairs
+            passed = screen("retest-", held, a.retest_pairs)
+            if passed and prior:
+                opts = dict(pairs=a.retest_pairs, equal=True)
+                check = play("history", candidate, prior, held + a.retest_pairs, **opts)
+                old = play("history-control", best, prior, held + a.retest_pairs, **opts)
+                passed = check["score"] >= old["score"] - .02
+                result.update(history=check["score"], history_control=old["score"])
         if passed:
+            history.append(best)
             best = candidate.resolve()
-        result = dict(round=n, promoted=passed, incumbent=str(best), score=head["score"],
-                      anchor=anchor["score"], control=control["score"], next_seed=start + stride)
+        result.update(promoted=passed, incumbent=str(best))
         (path / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         print(json.dumps(result), flush=True)
 
