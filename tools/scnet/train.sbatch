@@ -15,6 +15,10 @@ cd "${SLURM_SUBMIT_DIR:?submit via sbatch}"
 root=$PWD
 job="$root/runs/${SLURM_JOB_ID:?}"
 mkdir "$job"
+# Some nodes have a full system /tmp despite free space in the project.
+# Bash here-documents and the training subprocesses share this private job directory.
+export TMPDIR="$job/tmp"
+mkdir "$TMPDIR"
 type module >/dev/null 2>&1 || source /etc/profile.d/modules.sh
 module purge
 module load compiler/dtk/26.10 mpi/openmpi/5.0.3/gcc-8.5.0/shca
