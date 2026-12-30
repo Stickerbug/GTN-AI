@@ -199,15 +199,15 @@ def examples(paths, policy, positions, *, refine=False):
     return rows, list(ids), torch.cat((x, (hot[:, 1] - hot[:, 0]).float(), cross), 1)
 
 
-def fit(rows, matrix, paths, weight, ridge, device, *, prior=None, strength=None):
+def fit(rows, matrix, paths, weight, ridge, device, *, prior=None, strength=None, cache=None):
     if paths:
         from .value import gains
         if prior is None:
-            score = gains(paths, rows, weight, device)
+            score = gains(paths, rows, weight, device, cache=cache)
         else:
             # Each rollout source can have a different policy and opponent.
             # Fit its own cross-fitted teacher, bounding peak memory as well.
-            score = torch.cat([gains([paths[i]], list(group), weight, device)
+            score = torch.cat([gains([paths[i]], list(group), weight, device, cache=cache)
                                for i, group in groupby(rows, key=lambda r: r["source"])])
     else:
         score = torch.tensor([r["treatment"] - r["control"] for r in rows])
@@ -231,6 +231,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trials", type=Path, nargs="+")
     p.add_argument("--positions", type=Path, nargs="+")
+    p.add_argument("--forecast-cache", type=Path, help="reuse held-out position estimates in this directory")
     p.add_argument("--init", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--device", default="cpu")
@@ -243,6 +244,8 @@ def main(argv=None):
     p.add_argument("--wide-margin", type=float, help="consider other actions within this logit gap")
     p.add_argument("--gap-penalty", type=float, help="required extra gain per logit of distance")
     a = p.parse_args(argv)
+    if a.forecast_cache and not a.positions:
+        p.error("--forecast-cache requires --positions")
     if a.output.exists() or not 0 < a.ridge < math.inf or not 0 < a.position_weight <= 1:
         p.error("use a new output path, positive ridge and a weight in (0,1]")
     refine = a.prior_weight is not None
@@ -263,7 +266,7 @@ def main(argv=None):
         p.error("this comparison requires a full-view battle policy")
     rows, labels, x = examples(a.trials, policy, a.positions, refine=refine)
     coefficients = fit(rows, x, a.positions, a.position_weight, a.ridge, device_for(a.device),
-                       prior=policy.ranker, strength=a.prior_weight)
+                       prior=policy.ranker, strength=a.prior_weight, cache=a.forecast_cache)
     spec = dict(labels=labels, coefficients=coefficients, margin=a.margin, threshold=a.threshold)
     if a.wide_margin or a.gap_penalty:
         spec.update(wide_margin=a.wide_margin, gap_penalty=a.gap_penalty)

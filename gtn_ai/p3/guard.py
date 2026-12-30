@@ -112,7 +112,7 @@ class Responses:
         return roles, values
 
 
-def train(policy, paths, histories, weight, ridge, minimum, device):
+def train(policy, paths, histories, weight, ridge, minimum, device, *, cache=None):
     """Learn signed score differences from spending vs declining at one legal window."""
     import torch
 
@@ -147,7 +147,7 @@ def train(policy, paths, histories, weight, ridge, minimum, device):
         if not section:
             raise ValueError("empty response trial file")
         if histories:
-            targets.append(gains([histories[index]], section, weight, device))
+            targets.append(gains([histories[index]], section, weight, device, cache=cache))
             for r in section:
                 del r["snapshot"]
         else:
@@ -189,6 +189,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trials", type=Path, nargs="+")
     p.add_argument("--positions", type=Path, nargs="+")
+    p.add_argument("--forecast-cache", type=Path, help="reuse held-out position estimates in this directory")
     p.add_argument("--init", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--device", default="cpu")
@@ -197,6 +198,8 @@ def main():
     p.add_argument("--min-examples", type=int, default=64)
     p.add_argument("--threshold", type=float, default=.009)
     a = p.parse_args()
+    if a.forecast_cache and not a.positions:
+        p.error("--forecast-cache requires --positions")
     if a.output.exists() or not 0 < a.ridge < math.inf or a.min_examples < 1 or not 0 <= a.threshold < 1:
         p.error("use a new file, positive ridge and sample count, and a threshold in [0,1)")
     if a.positions and (len(a.positions) != len(a.trials) or not 0 < a.position_weight <= 1):
@@ -205,7 +208,7 @@ def main():
     if not policy.tactics or policy.opponent_view != "full":
         p.error("expected a full-view tactical checkpoint")
     labels, weights, summary = train(policy, a.trials, a.positions, a.position_weight, a.ridge,
-                                     a.min_examples, device_for(a.device))
+                                     a.min_examples, device_for(a.device), cache=a.forecast_cache)
     response = dict(labels=labels, weights=weights.tolist(), threshold=a.threshold)
     spec = dict(policy.tactics, response=response)
     Ranker(spec)

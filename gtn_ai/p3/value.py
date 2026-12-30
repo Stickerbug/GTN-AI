@@ -6,10 +6,15 @@ All frames, branches and final scores of a seed belong to the same fold.
 from __future__ import annotations
 
 import gzip
+import hashlib
+import json
+import tempfile
 from array import array
 from collections import defaultdict
 from math import copysign, log1p
+from pathlib import Path
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -207,8 +212,7 @@ def estimate(x, scores, folds):
     return predictions
 
 
-def gains(paths, rows, weight, device="cpu"):
-    """Only the training target uses successors. The student still sees the original menu."""
+def _forecast(paths, rows, outcomes, device):
     x, scores, folds, pair = pack(paths, rows)
     # Transfer once. Keep the fitted models and training batches on one
     # device, then bring back only one scalar per position for the labels.
@@ -217,9 +221,46 @@ def gains(paths, rows, weight, device="cpu"):
         forecast = estimate(x, scores.to(device), folds).cpu()
     if not torch.isfinite(forecast).all():
         raise ValueError("non-finite position estimates")
-    outcomes = torch.tensor([[r["control"], r["treatment"]] for r in rows])
     # A line that ended before a horizon uses its real outcome, not a prediction.
     values = torch.where(pair >= 0, forecast[pair], outcomes[:, :, None])
     weights = torch.tensor([1., 1., 2., 1.])
-    blend = outcomes * (1 - weight) + (values @ (weights / weights.sum())) * weight
+    return values @ (weights / weights.sum())
+
+
+def _cache_key(paths, rows, device):
+    # Changing an action model or its ridge penalty does not change these
+    # estimates. Changing the source grouping, order or any root does.
+    key = hashlib.sha256(Path(__file__).read_bytes())
+    key.update(f"{torch.__version__}/{device}/{torch.get_num_threads()}".encode())
+    for path in paths:
+        digest = hashlib.sha256()
+        with Path(path).open("rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                digest.update(block)
+        key.update(digest.digest())
+    for row in rows:
+        root = [row[k] for k in ("seed", "control", "treatment", "snapshot")]
+        key.update(json.dumps(root, separators=(",", ":"), allow_nan=False).encode())
+    return key.hexdigest()
+
+
+def gains(paths, rows, weight, device="cpu", *, cache=None):
+    """Cache only the two held-out means per decision, before outcome blending."""
+    outcomes = torch.tensor([[r["control"], r["treatment"]] for r in rows])
+    dest = Path(cache) / (_cache_key(paths, rows, device) + ".npz") if cache else None
+    if dest and dest.exists():
+        with np.load(dest, allow_pickle=False) as data:
+            scores = torch.from_numpy(data["scores"])
+            if (data["key"].item() != dest.stem or scores.shape != outcomes.shape
+                    or scores.dtype != torch.float32 or not ((scores >= 0) & (scores <= 1)).all()):
+                raise ValueError("invalid cached position forecasts")
+    else:
+        scores = _forecast(paths, rows, outcomes, device)
+        if dest:
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+                file = Path(tmp) / dest.name
+                np.savez(file, key=dest.stem, scores=scores.numpy())
+                file.replace(dest)
+    blend = outcomes * (1 - weight) + scores * weight
     return blend[:, 1] - blend[:, 0]
