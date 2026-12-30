@@ -1,4 +1,4 @@
-"""Collect fresh on-policy games, train a challenger and gate it on unseen pairs.
+"""Train a challenger or evaluate an offline checkpoint on unseen pairs.
 
 This tool only writes a local result manifest. It cannot replace a deployed model.
 """
@@ -29,6 +29,7 @@ def main():
     p.add_argument("--vanilla", type=Path)
     p.add_argument("--public-key", type=Path)
     p.add_argument("--init", type=Path, required=True)
+    p.add_argument("--candidate", type=Path, help="evaluate an existing checkpoint without sampling or training")
     p.add_argument("--dir", type=Path, required=True)
     p.add_argument("--device", default="cpu", help="optimizer device (arena defaults to CPU)")
     p.add_argument("--arena-device", default="cpu")
@@ -40,12 +41,23 @@ def main():
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
-    stride = a.games + 2 * a.pairs
-    if not (a.games >= 4 and 0 < a.pairs and a.rounds > 0 and 1 <= a.batch <= 256
+    best = a.init.resolve(strict=True)
+    if a.candidate:
+        if a.rounds != 1:
+            p.error("a supplied candidate can only be evaluated once per run")
+        import torch
+        a.candidate = a.candidate.resolve(strict=True)
+        # Check provenance before starting the engine. The arena verifies the actual weights.
+        saved = torch.load(a.candidate, map_location="meta", weights_only=True)
+        initial = torch.load(best, map_location="meta", weights_only=True)
+        if saved["objective"] == "ppo" and saved["parent"] != initial["digest"]:
+            p.error("PPO candidate was sampled from a different checkpoint")
+    training_games = 0 if a.candidate else a.games
+    stride = training_games + 2 * a.pairs
+    if not ((a.candidate or a.games >= 4) and 0 < a.pairs and a.rounds > 0 and 1 <= a.batch <= 256
             and 1 <= a.workers <= 64 and 0 <= a.seed and a.seed + stride * a.rounds <= 2**64):
         p.error("invalid game, batch or seed range")
     a.dir.mkdir(parents=True, exist_ok=False)
-    best = a.init.resolve(strict=True)
     for n in range(a.rounds):
         path = a.dir / f"{n:03d}"
         path.mkdir()
@@ -64,15 +76,16 @@ def main():
                 raise RuntimeError(f"incomplete games in {label}; no promotion")
             return report
 
-        half = a.games // 2
-        play("mirror", best, best, start, half, mirror=True)
-        play("mixed", best, a.anchor, start + half, a.games - half)
-        candidate = path / "candidate.pt"
-        subprocess.run([sys.executable, "-m", "gtn_ai.p3.train", str(path / "mirror.jsonl.gz"),
-                        str(path / "mixed.jsonl.gz"), "--cache", str(path / "cache"),
-                        "--objective", "ppo", "--init", str(best), "--output", str(candidate),
-                        "--device", a.device, "--seed", str(start)], check=True)
-        held = start + a.games
+        candidate = a.candidate or path / "candidate.pt"
+        if training_games:
+            half = training_games // 2
+            play("mirror", best, best, start, half, mirror=True)
+            play("mixed", best, a.anchor, start + half, training_games - half)
+            subprocess.run([sys.executable, "-m", "gtn_ai.p3.train", str(path / "mirror.jsonl.gz"),
+                            str(path / "mixed.jsonl.gz"), "--cache", str(path / "cache"),
+                            "--objective", "ppo", "--init", str(best), "--output", str(candidate),
+                            "--device", a.device, "--seed", str(start)], check=True)
+        held = start + training_games
         head = play("head", candidate, best, held)
         anchor = play("anchor", candidate, a.anchor, held + a.pairs)
         control = play("control", best, a.anchor, held + a.pairs)

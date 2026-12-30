@@ -49,6 +49,6 @@ python -m gtn_ai.p3.export runs/seed.pt --verify runs/check.jsonl.gz --output ru
 python -m gtn_ai.inference_server --policy "p3-onnx:runs/seed.onnx" --host 127.0.0.1
 ```
 
-离线包内含最小训练代码、缓存、校验表和说明。制作 PPO 包时同时提供 `--init` 和对应采样缓存。设备使用配套 PyTorch，先验证算子、数值一致性和完整训练耗时。探针的单批驻卡吞吐不等于整套数据生成与训练吞吐。此工程不会连接超算或提交作业。
+离线包内含最小训练代码、缓存、校验表和说明。制作 PPO 包时同时提供 `--init` 和对应采样缓存。设备使用配套 PyTorch，先验证算子、数值一致性和完整训练耗时。探针的单批驻卡吞吐不等于整套数据生成与训练吞吐。打包命令不会连接超算或提交作业。华中一区 BW-1 使用[单卡环境和 Slurm 脚本](PHELREN_SCNET.md)。
 
 导出使用本地 PyTorch 和 `p3-export` 依赖，在独立菜单上比对分数、价值与动作后写入 ONNX。推理只需 `p3-runtime`。健康接口返回 `pregame`、模型标识及规则指纹。游戏服仍需显式切换，任意训练或评估命令都不会部署。

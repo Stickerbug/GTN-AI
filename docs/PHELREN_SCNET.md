@@ -1,0 +1,61 @@
+# 在 SCNet 华中一区运行 Phelren 3
+
+适用于 D003 的共享队列 `hx1hdtest`。把 `tools/scnet/` 中的文件放到自己的 `~/phelren3/`。登录节点只处理文件、安装软件和管理作业。模拟对局、评估和 ONNX 导出继续使用本地机器。
+
+## 准备
+
+当前环境使用 Sugon OS 8.9、Python 3.12、DTK 26.10、OpenMPI 4.1.5 和海光适配的 PyTorch 2.11。安装脚本只写当前目录的虚拟环境、软件包和运行目录，不改登录配置。环境已安装时跳过这一步。
+
+单卡模式也需要加载 OpenMPI，海光 PyTorch 动态链接了 `libmpi.so.40`。准备脚本会检查扩展依赖。
+
+```bash
+cd ~/phelren3
+bash prepare.sh
+```
+
+在训练仓库使用 `python -m gtn_ai.p3.bundle` 生成离线包。PPO 包需要与生成轨迹时完全相同的 `--init`。先在本地执行 `sha256sum <压缩包>`，将可信包传至 `~/phelren3/bundles/`。不要在同一次传输里用远端计算的哈希值代替本地记录。
+
+```bash
+cd ~/phelren3
+name=Phelren-3-PPO.zip
+digest=7ed9ee69a1d59ec2b7023f880ba94914701ba02e817b437e489f3c232b94d0c3
+bash stage.sh "bundles/$name" "$digest"
+```
+
+上例对应首批 512 局 PPO 数据。换一批数据时同时换文件名和摘要。解压目录以内容摘要命名，重复准备不会覆盖旧数据。
+
+## 单卡验证
+
+确认资源包及有效期。脚本限制在一个节点、一张卡、一个进程、5 分钟以内，禁用自动重新排队，采用共享分配。下面的命令先把作业挂起。检查队列、时间和 `ReqTRES` 的 `gres/dcu=1` 后再释放。释放并开始运行会消耗卡时。若资源请求与预期不符，使用 `scancel "$job"` 取消自己的挂起作业。
+
+```bash
+job=$(sbatch --hold --parsable train.sbatch "$PWD/releases/$digest")
+job=${job%%;*}
+scontrol show job "$job"
+```
+
+```bash
+scontrol release "$job"
+squeue -j "$job"
+sacct -X -j "$job" -o JobID,State,ElapsedRaw,AllocTRES%80,ExitCode
+cat "runs/phelren3-$job.log"
+```
+
+训练先确认单卡可见并比较 CPU 与 DCU 的前向分数，再检查损失、梯度更新、缓存来源和规则版本。PPO 还会重新计算采样概率和值。探针吞吐只计算驻卡批次，完整训练还要读取分片并重组动作菜单。
+
+作业完成后，按 `sacct -X` 的整作业记录估算用量。单卡运行秒数除以 3600 即为卡时，5 分钟最多约 0.0833 卡时。不要把作业步骤或排队时间加进去。核对时看 `gres/dcu` 分配数，实际扣减以 SCNet 账单为准。
+
+## 取回候选并在本地评估
+
+成功后将 `runs/<作业号>/candidate.pt` 和同目录的 `SHA256SUMS` 传回本地目录 `runs/download`。在 GTN-AI 根目录执行，沿用[本地训练手册](PHELREN_3.md)的 `A` 参数，指定相同的游戏、引擎、卡包和验签公钥。将 `--init` 指向生成这批轨迹的模型。首包可以直接使用包内的 `init.pt`。
+
+```bash
+(cd runs/download && sha256sum -c SHA256SUMS) &&
+python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt \
+  --candidate runs/download/candidate.pt --dir runs/check-01 \
+  --pairs 100 --seed 230001 --anchor baseline
+```
+
+`--candidate` 会跳过采样和训练。对于 PPO，先核对起始权重，再换座对战原模型，最后双方分别对战同一个固定对手。三组共 600 局。结果写入 `runs/check-01/000/result.json`。下轮使用新的目录、独立的评估种子和重新采集的训练数据。通过初筛仍需独立复测。这个命令不会推送、部署或申请计算资源。
+
+依据 [SCNet 计费说明](https://www.scnet.cn/help/docs/mainsite/hpc/advanced-guide/billing-rule/)、[SCNet 环境说明](https://www.scnet.cn/help/docs/mainsite/ai/appendix/environment-conda/)和[海光 DAS 软件包](https://download.sourcefind.cn:65024/4/main/pytorch/DAS2.0/)。
