@@ -26,7 +26,7 @@ except ImportError:
 
 @contextmanager
 def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
-           *, require_full=False, checkpoint=False):
+           *, require_full=False, checkpoint=False, phase_views=False):
     # Do not pass database paths, service configuration, or signing secrets.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
     env.update(GTN_INSTANCE="dev", TOKIO_WORKER_THREADS="1")
@@ -45,6 +45,8 @@ def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Pa
                 raise ValueError("unknown arena protocol")
             if require_full and not info.get("full_view"):
                 raise ValueError("this engine lacks the Phelren opponent view")
+            if phase_views and not info.get("opening_view"):
+                raise ValueError("this lab engine lacks separate round-zero views")
             if checkpoint and (not info.get("checkpoint") or checkpoint > info.get("max_checkpoints", 1)):
                 raise ValueError(f"lab engine must support {int(checkpoint)} checkpoint(s) per game")
             yield proc, info["loadout"]["ruleset_fingerprint"]
@@ -70,8 +72,12 @@ class Episode:
     def side(self, row):
         return row["seat"] ^ self.swapped
 
-    def start(self, view):
-        return {"seed": self.seed, "full_view": {"none": 0, "a": 1 << self.swapped, "both": 3}[view]}
+    def start(self, view, opening=None):
+        masks = {"none": 0, "a": 1 << self.swapped, "both": 3}
+        start = {"seed": self.seed, "full_view": masks[view]}
+        if opening is not None:
+            start["opening_view"] = masks[opening]
+        return start
 
     def resume(self):
         return None
@@ -146,9 +152,13 @@ def run(args, *, jobs=None):
     size = min(args.batch, n if args.games else n * 2)
     episodes = [next(jobs) for _ in range(size)]
     view = args.view
+    opening = getattr(args, "opening_view", None)
+    if opening is not None and (args.output or args.games or args.sample_a or args.sample_b
+                                or getattr(args, "shared_opening", False)):
+        raise ValueError("a separate opening view is only for paired greedy policy evaluation")
     if args.output and view == "both":
         raise ValueError("two privileged seats are for matched evaluation only")
-    commands = [ep.start(view) for ep in episodes]
+    commands = [ep.start(view, opening) for ep in episodes]
     record = [args.output is not None, args.output is not None and view != "a"]
     counts = [Counter(), Counter()]
     scores = defaultdict(list)
@@ -164,7 +174,7 @@ def run(args, *, jobs=None):
         workers = []
         for _ in range(min(args.workers, size)):
             proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key,
-                                                  require_full=view != "none",
+                                                  require_full=view != "none", phase_views=opening is not None,
                                                   checkpoint=getattr(args, "checkpoint", False)))
             if workers and fp != fingerprint:
                 raise ValueError("inconsistent game versions")
@@ -243,7 +253,7 @@ def run(args, *, jobs=None):
                             continue
                     episodes[i] = next(jobs, None)
                     if episodes[i]:
-                        commands[i] = episodes[i].start(view)
+                        commands[i] = episodes[i].start(view, opening)
                     continue
                 decisions += 1
                 side = ep.side(row)
@@ -273,6 +283,8 @@ def run(args, *, jobs=None):
                     commands[i] = ep.record(row, identities[side], index, logp, value, record[side], logits)
     result = report(scores, counts, identities, fingerprint, decisions, time.monotonic() - start, errors)
     result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
+    if opening is not None:
+        result["opening_view"] = opening
     if getattr(args, "by_seed", False) and not errors:
         result["scores"] = [sum(scores[i]) / 2 for i in range(args.seed, args.seed + n)]
     return result
@@ -292,6 +304,8 @@ def main():
                         help="evaluate only battle play, both sides draft and mulligan with baseline")
     parser.add_argument("--view", choices=("a", "both", "none"), default="a",
                         help="which policy sees the opponent's cards; both is evaluation-only")
+    parser.add_argument("--opening-view", choices=("a", "both", "none"),
+                        help="paired diagnostic only: override --view through the mulligan")
     count = parser.add_mutually_exclusive_group()
     count.add_argument("--pairs", type=int, default=10, help="paired games per seed with seats swapped")
     count.add_argument("--games", type=int, help="single games, distinct seeds for training")
