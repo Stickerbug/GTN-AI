@@ -43,7 +43,7 @@ def paired_candidate(args, best, prior, stage, start, path):
         cfg = argparse.Namespace(game=args.game, engine=args.engine, vanilla=args.vanilla,
                                  public_key=args.public_key, output=output, stage=stage, trials=size, close_margin=gap,
                                  followup_margin=args.followup_margin if stage == "battle" else None,
-                                 sites=args.sites if stage in ("draft", "battle") else 1,
+                                 processes=args.processes, sites=args.sites if stage in ("draft", "battle") else 1,
                                  seed=start, policy_a=policy, policy_b=str(rival))
         report = collect(cfg)
         (path / f"trial-{i}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -57,7 +57,7 @@ def paired_candidate(args, best, prior, stage, start, path):
             options.extend(["--caution", str(args.caution)])
         elif stage == "battle" and margin is not None:
             options.extend(["--caution", "0.35"])
-        improve.main([*files, "--init", str(best), "--cache", str(args.cache), *options,
+        improve.main([*files, "--init", str(best), "--cache", str(args.cache), "--device", args.device, *options,
                       "--output", str(path / "candidate.pt"), "--seed", str(start)])
     except improve.NoImprovement as exc:
         return str(exc)
@@ -92,6 +92,7 @@ def main():
     p.add_argument("--stages", nargs="+", choices=STAGES, help="one paired intervention round per stage")
     p.add_argument("--cache", type=Path, help="full-view rehearsal cache for --stages")
     p.add_argument("--trials", type=int, default=4096, help="trial pairs per stage")
+    p.add_argument("--processes", type=int, default=1, help="parallel CPU collectors for --stages")
     p.add_argument("--context", action=argparse.BooleanOptionalAction, default=True,
                    help="use the incumbent's frozen representation for paired effect estimates")
     p.add_argument("--ridge", type=float, help="regularization for paired action effects")
@@ -107,6 +108,8 @@ def main():
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
+    if not 1 <= a.processes <= 64 or (a.processes > 1 and not a.stages):
+        p.error("--processes needs --stages and a count between 1 and 64")
     if a.ridge is not None and not (a.stages and 0 < a.ridge < math.inf):
         p.error("--ridge requires --stages and a finite positive number")
     if a.caution is not None and not (a.stages and 0 <= a.caution < math.inf):
@@ -136,8 +139,8 @@ def main():
                 or meta.get("opponent_view", "public") != initial.get("opponent_view", "public")):
             p.error("fixed policy has incompatible rules or opponent view")
     if a.stages:
-        if a.candidate or not full or not a.cache or a.trials < 4 or a.device != "cpu" or a.rounds != 1:
-            p.error("--stages needs a full policy, --cache, CPU and at least 4 trials; list stages in order")
+        if a.candidate or not full or not a.cache or a.trials < 4 or a.rounds != 1:
+            p.error("--stages needs a full policy, --cache and at least 4 trials; list stages in order")
         info = json.loads((a.cache / "manifest.json").read_text())
         if info.get("opponent_view") != "full" or info["fingerprint"] != initial["fingerprint"]:
             p.error("rehearsal cache does not match the policy")

@@ -6,6 +6,7 @@ import gzip
 import json
 import math
 import random
+import shutil
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -178,6 +179,51 @@ class Trial(Episode):
 
 
 def collect(args):
+    """Give each process independent games, policy batches and Rust checkpoints."""
+    workers = getattr(args, "processes", 1)
+    if not 1 <= workers <= 64 or args.trials < 1 or not 0 <= args.seed <= 2**64 - args.trials:
+        raise ValueError("invalid process count or trial range")
+    workers = min(workers, args.trials)
+    if workers == 1:
+        return _collect(args)
+
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as work:
+        partitions = []
+        for i in range(workers):
+            start = i * args.trials // workers
+            end = (i + 1) * args.trials // workers
+            part = argparse.Namespace(**vars(args))
+            part.seed, part.trials = args.seed + start, end - start
+            part.output = Path(work) / f"{i}.gz"
+            partitions.append(part)
+        # Spawn is safe even after the parent has initialized a GPU.
+        with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
+            reports = list(pool.map(_collect, partitions))
+        merged = reports[0].copy()
+        counts = Counter()
+        archive = Path(work) / "all.gz"
+        # Concatenated gzip members need no decoding or re-encoding. Publish
+        # only if every process finished with the requested policies and rules.
+        with archive.open("xb") as out:
+            for part, report in zip(partitions, reports, strict=True):
+                if (any(report[k] != merged[k] for k in ("policies", "fingerprint"))
+                        or report["seed"] != part.seed or report["next_seed"] != part.seed + part.trials):
+                    raise ValueError("inconsistent trial shards")
+                for k in ("sampled_games", "compared", "changed_result", "followups",
+                          "changed_followup", "games", "decisions"):
+                    if k in report:
+                        counts[k] += report[k]
+                with part.output.open("rb") as source:
+                    shutil.copyfileobj(source, out)
+        args.output.hardlink_to(archive)
+        return dict(merged, **counts, next_seed=args.seed + args.trials, processes=workers)
+
+
+def _collect(args):
     counts = Counter()
     margin = getattr(args, "close_margin", None)
     followup = getattr(args, "followup_margin", None)
@@ -229,6 +275,7 @@ def main():
     cli.add_argument("--policy-b", default="baseline")
     cli.add_argument("--seed", type=int, required=True)
     cli.add_argument("--trials", type=int, required=True)
+    cli.add_argument("--processes", type=int, default=1, help="independent CPU collectors, 1 to 64")
     cli.add_argument("--stage", choices=STAGES, required=True)
     cli.add_argument("--sites", type=int, default=1, help="maximum interventions sharing an original game")
     cli.add_argument("--close-margin", type=float, help="compare distinct top moves within this logit gap")

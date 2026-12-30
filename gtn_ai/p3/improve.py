@@ -14,7 +14,7 @@ from torch.nn import functional as F
 
 from .arena import decode_batch
 from .features import FORMAT, VOCAB, greedy_index, opponent_view, rules
-from .model import _ranges, batch, digest_of, encode, load_policy
+from .model import _ranges, batch, device_for, digest_of, encode, load_policy
 from .train import batches, save_epoch
 from .trials import stage
 
@@ -194,6 +194,7 @@ def main(argv=None):
     p.add_argument("--cache", required=True, type=Path, help="rehearsal positions from the same ruleset")
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", default="cpu", help="optimizer device; effect estimation stays on CPU")
     p.add_argument("--epochs", type=int, default=6)
     p.add_argument("--lr", type=float, default=.001)
     p.add_argument("--ridge", type=float, default=12)
@@ -204,7 +205,7 @@ def main(argv=None):
     if (args.output.exists() or args.epochs <= 0 or not 0 < args.lr < math.inf
             or not 0 < args.ridge < math.inf or not 0 <= args.caution < math.inf):
         p.error("use a new output path and positive training parameters")
-    args.batch_size, args.device = 128, "cpu"
+    args.batch_size, args.device = 128, device_for(args.device)
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
     policy = load_policy(args.init)
@@ -218,9 +219,11 @@ def main(argv=None):
                    seed=args.seed, ridge=args.ridge, caution=args.caution, epochs=args.epochs, lr=args.lr,
                    outcome_changes=sum(r["control"] != r["treatment"] for r in rows[:current]))
     summary["roots"] = len({r["seed"] for r in rows[:current]})
+    summary["device"] = str(args.device)
     if args.evidence:
         summary["historical"] = len(rows) - current
     print(json.dumps(summary), flush=True)
+    policy.net.to(args.device)
     net = copy.deepcopy(policy.net).train()
     optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr)
     # Rehearse old decisions on unrelated positions to limit forgetting.
@@ -236,15 +239,15 @@ def main(argv=None):
             inputs, scores, values = next(memory)
             old, value = net(*inputs)
             retain = F.kl_div((old / 2).log_softmax(-1), (scores / 2).softmax(-1), reduction="batchmean")
-            logits, _ = net(*batch(data, "cpu", ids))
+            logits, _ = net(*batch(data, args.device, ids))
             if summary["stage"] == "battle":
                 pairs, probability = labels
                 # Normalize over every legal action, assigning probability
                 # mass only to the two choices played through to the end.
-                first, second = logits.log_softmax(-1).gather(1, pairs[ids]).unbind(1)
-                task = -torch.lerp(first, second, probability[ids]).mean()
+                first, second = logits.log_softmax(-1).gather(1, pairs[ids].to(args.device)).unbind(1)
+                task = -torch.lerp(first, second, probability[ids].to(args.device)).mean()
             else:
-                task = F.cross_entropy(logits, labels[ids])
+                task = F.cross_entropy(logits, labels[ids].to(args.device))
             loss = task + 4 * retain + F.mse_loss(value, values)
             if not torch.isfinite(loss):
                 raise ValueError("nonfinite update")
@@ -252,7 +255,7 @@ def main(argv=None):
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
             optimizer.step()
-    weights = net.state_dict()
+    weights = net.cpu().state_dict()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     save_epoch(args.output, dict(weights=weights, digest=digest_of(weights), parent=policy.digest,
                                 format=FORMAT, fingerprint=policy.fingerprint, epoch=1,
