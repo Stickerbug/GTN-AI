@@ -16,6 +16,7 @@ from torch.nn import functional as F
 from .arena import decode_batch
 from .features import FORMAT, VOCAB, greedy_index, opponent_view, rules
 from .model import _ranges, batch, device_for, digest_of, encode, load_policy
+from .positions import snapshot
 from .train import batches, save_epoch
 from .trials import DRAFT_TARGETS, stage
 
@@ -101,6 +102,10 @@ def pack_trials(args, policy):
         nonlocal start
         for row in read_trials(paths, policy, rows, one_step=args.one_step):
             rows.append({k: row[k] for k in ("stage", "seed", "original", "other", "control", "treatment")})
+            if args.positions:
+                if row["stage"] != "battle":
+                    raise ValueError("position targets require battle trials")
+                rows[-1]["snapshot"] = snapshot(row["observation"])
             if args.draft_targets == "budget" and row["stage"] == "draft":
                 for i, action in enumerate(row["legal_actions"]):
                     if action["kind"] == "draft_reroll":
@@ -242,10 +247,11 @@ def targets(rows, data, net, args, current):
 
 
 @torch.no_grad()
-def preferences(rows, data, net, size):
+def preferences(rows, data, net, size, gain=None):
     """Compare just the two evaluated actions, relative to the incumbent's own odds."""
     pairs = torch.tensor([(r["original"], r["other"]) for r in rows])
-    gain = torch.tensor([r["treatment"] - r["control"] for r in rows], dtype=torch.float32)
+    if gain is None:
+        gain = torch.tensor([r["treatment"] - r["control"] for r in rows], dtype=torch.float32)
     if not (gain > 0).any():
         raise NoImprovement("no alternative beat the incumbent in these trials")
     margins = []
@@ -283,10 +289,21 @@ def main(argv=None):
                    help="consider all moves, keep rerolls, compare tested alternatives or model the redraw budget")
     p.add_argument("--one-step", action="store_true", help="ignore all follow-ups for a matched ablation")
     p.add_argument("--preference-weight", type=float, help="learn relative action odds directly from paired results")
+    p.add_argument("--positions", nargs="+", type=Path,
+                   help="successor traces generated alongside paired battle trials")
+    p.add_argument("--position-weight", type=float, help="blend held-out position estimates into preferences (default .65)")
     p.add_argument("--context", action="store_true", help="condition action effects on the current position")
     args = p.parse_args(argv)
     if args.output.exists() or args.epochs <= 0 or not 0 < args.lr < math.inf:
         p.error("use a new output path and positive training parameters")
+    if args.positions:
+        if args.preference_weight is None or len(args.positions) != len(args.trials):
+            p.error("position targets require --preference-weight and one positions file per trials file")
+        args.position_weight = .65 if args.position_weight is None else args.position_weight
+        if not 0 < args.position_weight <= 1:
+            p.error("--position-weight must be in (0, 1]")
+    elif args.position_weight is not None:
+        p.error("--position-weight requires --positions")
     if args.preference_weight is not None:
         if not 0 < args.preference_weight < math.inf:
             p.error("--preference-weight must be finite and positive")
@@ -311,7 +328,13 @@ def main(argv=None):
     summary = dict(stage=rows[0]["stage"], trials=current, seed=args.seed, epochs=args.epochs, lr=args.lr,
                    outcome_changes=sum(r["control"] != r["treatment"] for r in rows[:current]))
     if args.preference_weight is not None:
-        labels = preferences(rows, data, policy.net, args.batch_size)
+        gain = None
+        if args.positions:
+            from .value import gains
+
+            gain = gains(args.positions, rows, args.position_weight)
+            summary["position_weight"] = args.position_weight
+        labels = preferences(rows, data, policy.net, args.batch_size, gain)
         summary.update(preference_weight=args.preference_weight, better=int((labels[2] > 0).sum()))
     else:
         labels, changed = targets(rows, data, policy.net, args, current)

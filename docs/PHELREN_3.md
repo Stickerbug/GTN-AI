@@ -146,6 +146,21 @@ python -m gtn_ai.p3.iterate "${A[@]}" --init runs/battle.pt --fixed-opening runs
 
 直接对战初筛和复测均需得分至少 52%，按种子配对的近似 95% 区间下界高于 50%。对固定陪练的退步不得超过 2 个百分点。指定了历史版本时，复测还要通过相同的退步检查。
 
+### 用后续局面辅助战斗训练
+
+一次选择可能帮玩家脱险，两条路线却都输掉了。给 `trials` 加上 `--record-positions`，让原局和改选局都记录 A 方实际遇到的后续决策。每个种子的所有分支始终在同一折。训练器只用其他折拟合两个小型估值网络，再对这一折预测下一次决策、下一轮、两轮后和第三次决策的得分。四次估计的权重依次为 1、1、2、1。提前结束的路线直接采用真实终局成绩。
+
+```bash
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --seed 3400001 --trials 1024 \
+  --policy-a 'runs/draft.pt|runs/battle.pt' --policy-b 'runs/draft.pt|runs/battle.pt' \
+  --sites 5 --close-margin 4 --record-positions --output runs/paired.jsonl.gz
+python -m gtn_ai.p3.improve runs/paired.jsonl.gz --positions runs/paired.positions.gz \
+  --init runs/battle.pt --cache runs/open --output runs/challenger.pt --seed 3418001 \
+  --preference-weight 5 --position-weight .65 --epochs 4 --lr .0006
+```
+
+训练前会校验每个改选点的起始局面和双方分数。每份对照文件都要提供配套的 `.positions.gz`。默认按 65% 局面估计和 35% 真实终局成绩计算两条路线的差，训练学生在原始菜单上调整这两个动作的相对偏好。不传 `--positions` 和 `--position-weight` 就只用终局成绩。采样时不能同时使用 `--followup-margin`。估值网络只在离线训练期间运行，导出的策略不读取后续局面，也不会增加在线推理次数。
+
 ### 验证两步配合
 
 给 `trials` 或 `iterate` 的战斗采样增加 `--followup-margin 4`，对原打法和新打法各自再试一次同回合的后续选择。两条路线都按同一分差上限选择不同的备选动作。如果没有合适的下一步就沿用原结果。对手始终由原策略控制。每个种子至多四条路线，已执行的共同前缀只需要计算一次。恢复后核对局面、可选动作和原始选择，任何一处不符就丢弃整批。

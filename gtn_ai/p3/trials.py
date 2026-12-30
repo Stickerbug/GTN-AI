@@ -9,10 +9,12 @@ import random
 import shutil
 import tempfile
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
 from .arena import Episode, run
 from .features import SCORE_TOLERANCE, action_features, greedy_index, opponent_view
+from .positions import snapshot
 
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
 CONTRASTS = {"response": "battle", "end_turn": "battle", "draft_reroll": "draft"}
@@ -55,10 +57,13 @@ def challenger(row, logits, chosen, margin):
 class Trial(Episode):
     """A pair uses the same seed, same seats and same policies, unlike a match evaluation."""
 
-    def __init__(self, seed, phase, emit, margin=None, followup=None, sites=1, contrast=None, rate=1.):
+    def __init__(self, seed, phase, emit, margin=None, followup=None, sites=1, contrast=None, rate=1.,
+                 positions=None):
         super().__init__(seed, seed % 2)
         self.phase, self.emit, self.margin = phase, emit, margin
         self.contrast, self.rate = contrast, rate
+        self.positions = positions
+        self.timeline, self.starts = [], []
         self.probe = random.Random(f"intervention/{phase}/{seed}")
         self.skip = self.draft_points = None
         self.visited = 0
@@ -161,11 +166,20 @@ class Trial(Episode):
                                              original=index, other=alt))
                     self.next_choice = self.followup is not None
                     save = True
+        if self.positions is not None and self.side(row) == 0 and row["observation"]["round"]:
+            if save:
+                self.starts.append(len(self.timeline))
+            self.timeline.append(snapshot(row["observation"]))
         action = super().record(row, policy, index, logp, value, False)
         return {"save": action, "point": len(self.samples) - 1} if save else action
 
     def finish(self, winner, stream):
         score = super().finish(winner, stream)
+        if self.positions is not None:
+            starts = self.starts if self.point is None else []
+            line = (self.seed, self.point, score, starts, self.timeline)
+            self.positions.write(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n")
+            self.timeline.clear()
         if not self.samples:
             return score
         if self.point is None:
@@ -199,6 +213,23 @@ class Trial(Episode):
     def resume(self):
         if self.restoring:
             return {"resume": True, "point": self.point}
+
+
+def positions_path(path):
+    stem = path.name.removesuffix(".gz").removesuffix(".jsonl")
+    return path.with_name(stem + ".positions.gz")
+
+
+def publish(archive, args):
+    recorded = getattr(args, "record_positions", False)
+    if recorded:
+        positions_path(args.output).hardlink_to(positions_path(archive))
+    try:
+        args.output.hardlink_to(archive)
+    except BaseException:
+        if recorded:
+            positions_path(args.output).unlink()
+        raise
 
 
 def collect(args):
@@ -242,7 +273,12 @@ def collect(args):
                         counts[k] += report[k]
                 with part.output.open("rb") as source:
                     shutil.copyfileobj(source, out)
-        args.output.hardlink_to(archive)
+        if getattr(args, "record_positions", False):
+            with positions_path(archive).open("xb") as out:
+                for part in partitions:
+                    with positions_path(part.output).open("rb") as source:
+                        shutil.copyfileobj(source, out)
+        publish(archive, args)
         return dict(merged, **counts, next_seed=args.seed + args.trials, processes=workers)
 
 
@@ -261,6 +297,9 @@ def _collect(args):
         raise ValueError("contrast requires the matching stage and no close margin")
     if not 0 <= rate <= 1 or (rate != 1 and not contrast):
         raise ValueError("contrast rate requires a contrast and a probability in [0,1]")
+    recorded = getattr(args, "record_positions", False)
+    if recorded and (args.stage != "battle" or followup is not None):
+        raise ValueError("position targets require battle trials without follow-ups")
     sites = getattr(args, "sites", 1)
     if sites < 1 or (sites > 1 and args.stage not in ("draft", "battle")):
         raise ValueError("multiple checkpoints require a draft or battle stage")
@@ -276,8 +315,6 @@ def _collect(args):
         packet = rows[0] if len(rows) == 1 else {"seed": rows[0]["seed"], "sites": rows}
         out.write(json.dumps(packet, ensure_ascii=False, separators=(",", ":")) + "\n")
 
-    jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate)
-            for seed in range(args.seed, args.seed + args.trials))
     cfg = argparse.Namespace(**vars(args))
     cfg.output, cfg.games, cfg.workers, cfg.batch = None, args.trials, 1, 64
     cfg.checkpoint = sites
@@ -285,11 +322,17 @@ def _collect(args):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as work:
         archive = Path(work) / "trials.gz"
-        with gzip.open(archive, "xt", encoding="utf-8", compresslevel=2) as out:
+        trace = (gzip.open(positions_path(archive), "xt", encoding="utf-8", compresslevel=1)
+                 if recorded else nullcontext())
+        with gzip.open(archive, "xt", encoding="utf-8", compresslevel=2) as out, trace as positions:
+            jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate, positions)
+                    for seed in range(args.seed, args.seed + args.trials))
             report = run(cfg, jobs=jobs)
         if report["errors"] or report["games"] != args.trials + counts["compared"] + counts["followups"]:
             raise RuntimeError(f"discard incomplete trials: {report['errors'][:3]}")
-        args.output.hardlink_to(archive)
+        publish(archive, args)
+    if recorded:
+        counts["record_positions"] = True
     return dict(counts, contrast=contrast, contrast_rate=rate, games=report["games"], decisions=report["decisions"],
                 stage=args.stage, seed=args.seed, sites=sites, close_margin=margin, followup_margin=followup,
                 next_seed=args.seed + args.trials, policies=report["policies"],
@@ -312,11 +355,13 @@ def main():
     cli.add_argument("--contrast-rate", type=float, default=1.,
                      help="probability to test passing, ending or rerolling when the policy did not")
     cli.add_argument("--followup-margin", type=float, help="try an alternative next action on both battle lines")
+    cli.add_argument("--record-positions", action="store_true",
+                     help="save paired battle continuations alongside the trials as .positions.gz")
     cli.add_argument("--output", required=True, type=Path)
     args = cli.parse_args()
     if args.trials < 1 or not 0 <= args.seed <= 2**64 - args.trials:
         cli.error("invalid seed range")
-    if args.output.exists():
+    if args.output.exists() or (args.record_positions and positions_path(args.output).exists()):
         cli.error("use a new output path")
     print(json.dumps(collect(args)))
 
