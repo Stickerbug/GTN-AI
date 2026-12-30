@@ -180,18 +180,21 @@ def estimate(x, scores, folds):
         if not valid.any():
             continue
         torch.random.default_generator.manual_seed(70412 + fold)
+        if x.is_cuda:
+            torch.cuda.default_generators[x.get_device()].manual_seed(70412 + fold)
         train = (~valid).nonzero().flatten()
         if len(train) < 2:
             raise ValueError("insufficient independent training positions")
+        valid, train = valid.to(x.device), train.to(x.device)
         # Do not use a holdout position to fit scaling or network parameters.
         mean, dev = x[train].mean(0), x[train].std(0).clamp_min(.45)
         z = ((x - mean) / dev).clamp_(-6, 6)
         for _ in range(2):
             net = nn.Sequential(nn.Linear(z.shape[1], 96), nn.SiLU(), nn.Dropout(.2),
-                                nn.Linear(96, 40), nn.SiLU(), nn.Linear(40, 1))
+                                nn.Linear(96, 40), nn.SiLU(), nn.Linear(40, 1)).to(x.device)
             optimizer = torch.optim.AdamW(net.parameters(), lr=.002, weight_decay=.08)
             for _ in range(4):
-                for batch in train[torch.randperm(len(train))].split(384):
+                for batch in train[torch.randperm(len(train), device=x.device)].split(384):
                     logits = net(z[batch]).flatten()
                     loss = nn.functional.binary_cross_entropy_with_logits(logits, scores[batch])
                     optimizer.zero_grad(set_to_none=True)
@@ -204,11 +207,16 @@ def estimate(x, scores, folds):
     return predictions
 
 
-def gains(paths, rows, weight):
+def gains(paths, rows, weight, device="cpu"):
     """Only the training target uses successors. The student still sees the original menu."""
     x, scores, folds, pair = pack(paths, rows)
-    with torch.random.fork_rng(devices=[]):
-        forecast = estimate(x, scores, folds)
+    # Transfer once. Keep the fitted models and training batches on one
+    # device, then bring back only one scalar per position for the labels.
+    x = x.to(device)
+    with torch.random.fork_rng(devices=[x.get_device()] if x.is_cuda else []):
+        forecast = estimate(x, scores.to(device), folds).cpu()
+    if not torch.isfinite(forecast).all():
+        raise ValueError("non-finite position estimates")
     outcomes = torch.tensor([[r["control"], r["treatment"]] for r in rows])
     # A line that ended before a horizon uses its real outcome, not a prediction.
     values = torch.where(pair >= 0, forecast[pair], outcomes[:, :, None])

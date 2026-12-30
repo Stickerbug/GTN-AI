@@ -332,7 +332,7 @@ def main(argv=None):
         if args.positions:
             from .value import gains
 
-            gain = gains(args.positions, rows, args.position_weight)
+            gain = gains(args.positions, rows, args.position_weight, args.device)
             summary["position_weight"] = args.position_weight
         labels = preferences(rows, data, policy.net, args.batch_size, gain)
         summary.update(preference_weight=args.preference_weight, better=int((labels[2] > 0).sum()))

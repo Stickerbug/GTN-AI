@@ -31,6 +31,48 @@ cd "${1:?expected extracted training bundle}"
 echo "Start $(date -Is) job=$SLURM_JOB_ID queue=$SLURM_JOB_PARTITION"
 echo "Visible devices HIP=${HIP_VISIBLE_DEVICES:-unset} ROCR=${ROCR_VISIBLE_DEVICES:-unset} CUDA=${CUDA_VISIBLE_DEVICES:-unset}"
 sha256sum --quiet -c SHA256SUMS
+if [[ -f gtn-server ]]; then
+    stage=${2:?supply opening, draft, battle or positions}
+    seed=${3:?supply the first unused seed}
+    count=${4:?supply the number of original games}
+    [[ $seed =~ ^[0-9]+$ && $count =~ ^[1-9][0-9]*$ ]]
+    init=opening.pt
+    rollout=()
+    outputs=(trials.json trials.jsonl.gz)
+    case "$stage" in
+        opening) fit=(--context --caution .55) ;;
+        draft) rollout=(--sites 4); fit=(--draft-targets cards --ridge 96 --caution .75) ;;
+        battle)
+            init=battle.pt
+            rollout=(--sites 4 --close-margin 2.5 --followup-margin 4)
+            fit=(--context --caution .35) ;;
+        positions)
+            stage=battle
+            init=battle.pt
+            rollout=(--sites 5 --close-margin 3 --record-positions)
+            fit=(--positions "$job/trials.positions.gz" --position-weight .65 --preference-weight 5 --epochs 4 --lr .0006)
+            outputs+=(trials.positions.gz) ;;
+        *) echo "Unsupported stage $stage" >&2; exit 2 ;;
+    esac
+    # Unzipping on another host can drop the executable bit. Keep the
+    # verified release read-only and give just this job its own executable.
+    install -m 700 gtn-server "$job/gtn-server"
+    policy='opening.pt|battle.pt'
+    "$py" -m p3.trials --game "$job" --engine "$job/gtn-server" \
+        --vanilla "Vanilla Cards.gtnmod" --public-key public.pem \
+        --stage "$stage" --seed "$seed" --trials "$count" --processes "${SLURM_CPUS_PER_TASK:?}" \
+        --policy-a "$policy" --policy-b "$policy" "${rollout[@]}" \
+        --output "$job/trials.jsonl.gz" | tee "$job/trials.json"
+    echo "Rollouts complete $(date -Is)"
+    # A failed accelerator run must not invalidate completed simulation data.
+    (cd "$job" && sha256sum "${outputs[@]}" > ROLLOUTS.sha256)
+    "$py" -m p3.improve "$job/trials.jsonl.gz" --init "$init" --cache cache --device cuda \
+        --seed "$seed" --output "$job/candidate.pt" "${fit[@]}" | tee "$job/training.json"
+    cd "$job"
+    sha256sum "${outputs[@]}" training.json candidate.pt | tee SHA256SUMS
+    echo "Finish $(date -Is)"
+    exit 0
+fi
 # Reuse one interpreter and DCU context. Avoid importing torch from the
 # shared filesystem three times for a short run.
 "$py" - "$job/candidate.pt" <<'PYTHON'

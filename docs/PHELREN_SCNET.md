@@ -1,6 +1,6 @@
 # 在 SCNet 华中一区运行 Phelren 3
 
-适用于 D003 的共享队列 `hx1hdtest`。把 `tools/scnet/` 中的文件放到自己的 `~/phelren3/`。登录节点只处理文件、安装软件和管理作业。模拟对局、评估和 ONNX 导出继续使用本地机器。
+适用于 D003 的共享队列 `hx1hdtest`。把 `tools/scnet/` 中的文件放到自己的 `~/phelren3/`。登录节点只处理文件、安装软件和管理作业。配对训练包可在计算节点上并行模拟对局。最终换座评估和 ONNX 导出留在本地。
 
 ## 准备
 
@@ -24,6 +24,27 @@ bash stage.sh "bundles/$name" "$digest"
 
 上例对应首批 512 局 PPO 数据。换一批数据时同时换文件名和摘要。解压目录以内容摘要命名，重复准备不会覆盖旧数据。
 
+## 配对训练包
+
+当瓶颈是模拟对局时，用配套的原版模组、验签公钥、完整视野的两段权重和演练缓存打包。只放离线引擎与训练数据，包内不含签名私钥、线上配置或数据库。模拟器必须能在目标节点的 Linux 上运行。建议使用静态链接的 x86-64 二进制，并先在空目录中验证握手、验签及一组固定对局。
+
+```bash
+python -m gtn_ai.p3.bundle --cache runs/open \
+  --opening runs/draft.pt --battle runs/battle.pt --engine "$BIN" \
+  --vanilla "$PACK/Vanilla Cards.gtnmod" --public-key "$PACK/public.pem" \
+  --output runs/paired.zip
+```
+
+按上节方法把压缩包传到自己的私有目录，核对本地记录的摘要并解包。阶段可选 `opening`、`draft`、`battle` 或 `positions`。组牌保留原有重抽决策，普通战斗会试第二步，每局最多取四处。后续局面估值用 `positions`，每局最多取五处，另存 `trials.positions.gz`，估值和策略更新使用同一张卡。最后两个参数为新种子起点和原局数。将下一节的提交命令替换为下面这条，再检查资源并释放作业。
+
+```bash
+job=$(sbatch --hold --parsable train.sbatch "$PWD/releases/$digest" opening 40000001 512)
+```
+
+每个 CPU 进程各跑一个 Rust 模拟器。训练侧能看见对手手牌和牌堆，陪练只用公开信息。模拟完成后，用一张卡更新候选权重。结果目录同时保存 `trials.jsonl.gz`、`trials.json`、`training.json`。保留这些文件即可在本地重新训练或和其他陪练样本合并。独立评估时固定另一段权重，给受训的开局和战斗分别搭配 `--fixed-battle`、`--fixed-opening`。
+
+模拟完成后先写入 `ROLLOUTS.sha256`，即使训练中断，也可先用 `sha256sum -c ROLLOUTS.sha256` 验证模拟数据并带回本地。使用 `positions` 时要连同配套的局面记录一起取回。完成训练的作业另有 `SHA256SUMS`，它同时覆盖数据、训练摘要与模型。五分钟作业先用小批量估算耗时，不能用排队时间推算可用卡时。
+
 ## 单卡验证
 
 确认资源包及有效期。脚本限制在一个节点、一张卡、一个进程、5 分钟以内，禁用自动重新排队，采用共享分配。下面的命令先把作业挂起。检查队列、时间和 `ReqTRES` 的 `gres/dcu=1` 后再释放。释放并开始运行会消耗卡时。若资源请求与预期不符，使用 `scancel "$job"` 取消自己的挂起作业。
@@ -41,7 +62,7 @@ sacct -X -j "$job" -o JobID,State,ElapsedRaw,AllocTRES%80,ExitCode
 cat "runs/phelren3-$job.log"
 ```
 
-训练先确认单卡可见并比较 CPU 与 DCU 的前向分数，再检查损失、梯度更新、缓存来源和规则版本。PPO 还会重新计算采样概率和值。探针吞吐只计算驻卡批次，完整训练还要读取分片并重组动作菜单。
+普通缓存包先确认单卡可见并比较 CPU 与 DCU 的前向分数，再检查损失、梯度更新、缓存来源和规则版本。PPO 还会重新计算采样概率和值。探针吞吐只计算驻卡批次，完整训练还要读取分片并重组动作菜单。
 
 作业完成后，按 `sacct -X` 的整作业记录估算用量。单卡运行秒数除以 3600 即为卡时，5 分钟最多约 0.0833 卡时。不要把作业步骤或排队时间加进去。核对时看 `gres/dcu` 分配数，实际扣减以 SCNet 账单为准。
 
