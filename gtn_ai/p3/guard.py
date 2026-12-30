@@ -9,7 +9,7 @@ from collections import Counter
 
 import numpy as np
 
-from .tactics import affordable, hit, life
+from .tactics import affordable, hit, life, payable
 
 WIDTH = 70
 
@@ -18,7 +18,7 @@ def threats(player, armor):
     """Estimate a damage budget, without counting mutually unaffordable attacks together."""
     e, m = player["elixir"], player["magic"]
     count = peak = best = 0
-    remaining = {(e, m): 0}
+    attacks = []
     for card in player.get("hand", ()):
         if card.get("card_type") != "thorn" or not affordable(card, e, m):
             continue
@@ -29,11 +29,8 @@ def threats(player, armor):
         best = max(best, damage)
         peak = max(peak, damage / max(1, card.get("base_hits", 1) + card.get("extra_hits", 0)))
         ce, cm = card.get("cost_e") or 0, card.get("cost_m") or 0
-        for (energy, magic), dealt in list(remaining.items()):
-            if energy >= ce and magic >= cm:
-                key = energy - ce, magic - cm
-                remaining[key] = max(remaining.get(key, 0), dealt + damage)
-    return count, peak, best, max(remaining.values())
+        attacks.append((ce, cm, damage))
+    return count, peak, best, payable(attacks, e, m)
 
 
 def features(obs, slot, budget):

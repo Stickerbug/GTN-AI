@@ -8,7 +8,7 @@ import numpy as np
 from .features import FORMAT, greedy_index, menu_features, opponent_view, rules
 
 
-def inputs(row, labels=None, responses=None):
+def inputs(row, labels=None, responses=None, budget=None):
     ids, weights, indices = [], [], []
     groups = [] if labels is not None else None
     for index, bag in enumerate(menu_features(row, groups)):
@@ -21,7 +21,7 @@ def inputs(row, labels=None, responses=None):
                 actions=np.arange(1, 1 + len(row["legal_actions"]), dtype=np.int64))
     if labels is not None:
         from . import tactics
-        feed.update(tactics.inputs(row, labels, groups))
+        feed.update(tactics.inputs(row, labels, groups, budget))
     if responses is not None:
         roles, features = responses.pack([row], len(row["legal_actions"]))
         feed.update(response_roles=roles[0], response_features=features[0])
@@ -45,6 +45,9 @@ class OnnxPolicy:
         self.digest = meta["digest"]
         self.name = "phelren-3-" + self.digest[:12]
         self.split = "opening_digest" in meta
+        self.budget = meta.get("tactical_budget")
+        if self.budget is not None and (self.budget not in ("shared", "thorn") or "tactical_labels" not in meta):
+            raise ValueError("invalid tactical budget metadata")
         self.labels = None
         if "tactical_labels" in meta:
             keys = json.loads(meta["tactical_labels"])
@@ -64,7 +67,7 @@ class OnnxPolicy:
             raise ValueError("observation does not match the policy's opponent view")
         if rules(row) != self.ruleset_fingerprint:
             raise ValueError("policy was trained on a different ruleset")
-        feed = inputs(row, self.labels, self.responses)
+        feed = inputs(row, self.labels, self.responses, self.budget)
         if self.split:
             feed["pregame"] = np.asarray(row["observation"]["round"] == 0)
         logits, value = self.session.run(["logits", "value"], feed)

@@ -23,6 +23,9 @@ class Ranker(nn.Module):
         self.labels = {tuple(key): i for i, key in enumerate(data["labels"])}
         self.margin = data["margin"]
         self.threshold = data["threshold"]
+        self.budget = data.get("budget")
+        if self.budget not in (None, "shared", "thorn"):
+            raise ValueError("unknown tactical budget")
         self.wide_margin = data.get("wide_margin", 0.)
         self.gap_penalty = data.get("gap_penalty", 0.)
         if (not 0 <= self.wide_margin < math.inf or not 0 <= self.gap_penalty < math.inf
@@ -148,7 +151,7 @@ class Ranker(nn.Module):
         features, labels, contexts = [], [], []
         for i, flags in zip(cases.tolist(), needed.tolist(), strict=True):
             row = rows[i]
-            menu = tactics.Menu(row["observation"])
+            menu = tactics.Menu(row["observation"], budget=self.budget)
             contexts.append(menu.context)
             for j, use in enumerate(flags):
                 if use:
@@ -164,7 +167,7 @@ class Ranker(nn.Module):
         return logits
 
 
-def examples(paths, policy, positions, *, refine=False):
+def examples(paths, policy, positions, *, refine=False, budget=None):
     from .improve import read_trials
 
     ids = dict(policy.ranker.labels) if refine else {}
@@ -185,7 +188,7 @@ def examples(paths, policy, positions, *, refine=False):
             if refine and (any(a["kind"] == "respond" for a in pair) or move_key(r, x) == move_key(r, y)):
                 continue
             row["used"] = True
-            menu = tactics.Menu(r["observation"])
+            menu = tactics.Menu(r["observation"], budget=budget)
             (a, left), (b, right) = map(menu.features, pair)
             moves.append([v - u for u, v in zip(a, b, strict=True)])
             states.append(menu.context)
@@ -239,6 +242,8 @@ def main(argv=None):
     p.add_argument("--ridge", type=float, default=120.)
     p.add_argument("--prior-weight", type=float,
                    help="refit active choices around this fraction of an existing tactical comparison")
+    p.add_argument("--budget", choices=("shared", "thorn"),
+                   help="limit hand totals by shared E and M, optionally count only Thorn damage")
     p.add_argument("--margin", type=float, help="maximum policy logit gap")
     p.add_argument("--threshold", type=float, help="minimum predicted score gain")
     p.add_argument("--wide-margin", type=float, help="consider other actions within this logit gap")
@@ -264,10 +269,13 @@ def main(argv=None):
         p.error("supply one position trace per trial file")
     if policy.opponent_view != "full":
         p.error("this comparison requires a full-view battle policy")
-    rows, labels, x = examples(a.trials, policy, a.positions, refine=refine)
+    budget = a.budget or getattr(policy.ranker, "budget", None)
+    rows, labels, x = examples(a.trials, policy, a.positions, refine=refine, budget=budget)
     coefficients = fit(rows, x, a.positions, a.position_weight, a.ridge, device_for(a.device),
                        prior=policy.ranker, strength=a.prior_weight, cache=a.forecast_cache)
     spec = dict(labels=labels, coefficients=coefficients, margin=a.margin, threshold=a.threshold)
+    if budget:
+        spec["budget"] = budget
     if a.wide_margin or a.gap_penalty:
         spec.update(wide_margin=a.wide_margin, gap_penalty=a.gap_penalty)
     if refine and "response" in policy.tactics:
@@ -276,6 +284,8 @@ def main(argv=None):
     weights = policy.net.state_dict()
     summary = dict(trials=len(rows), seeds=len({r["seed"] for r in rows}), coefficients=len(coefficients),
                    ridge=a.ridge, position_weight=a.position_weight if a.positions else 0, device=a.device)
+    if budget:
+        summary["budget"] = budget
     if refine:
         summary.update(prior_weight=a.prior_weight, active_pairs=len(x))
     a.output.parent.mkdir(parents=True, exist_ok=True)
