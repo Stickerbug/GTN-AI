@@ -32,11 +32,12 @@ echo "Start $(date -Is) job=$SLURM_JOB_ID queue=$SLURM_JOB_PARTITION"
 echo "Visible devices HIP=${HIP_VISIBLE_DEVICES:-unset} ROCR=${ROCR_VISIBLE_DEVICES:-unset} CUDA=${CUDA_VISIBLE_DEVICES:-unset}"
 sha256sum --quiet -c SHA256SUMS
 if [[ -f gtn-server ]]; then
-    stage=${2:?supply opening, draft, decks, battle or positions}
+    stage=${2:?supply opening, draft, decks, battle, positions, refine or response}
     seed=${3:?supply the first unused seed}
     count=${4:?supply the number of original games}
     [[ $seed =~ ^[0-9]+$ && $count =~ ^[1-9][0-9]*$ ]]
     init=opening.pt
+    trainer=improve
     rollout=()
     outputs=(trials.json trials.jsonl.gz)
     case "$stage" in
@@ -57,8 +58,34 @@ if [[ -f gtn-server ]]; then
             rollout=(--sites 5 --close-margin 3 --record-positions)
             fit=(--positions "$job/trials.positions.gz" --position-weight .65 --preference-weight 5 --epochs 4 --lr .0006)
             outputs+=(trials.positions.gz) ;;
+        refine|response)
+            init=battle.pt
+            rollout=(--sites 5 --record-positions)
+            fit=(--positions "$job/trials.positions.gz")
+            outputs+=(trials.positions.gz)
+            if [[ $stage == refine ]]; then
+                trainer=rank
+                rollout+=(--close-margin 5.5)
+                fit+=(--prior-weight .65 --ridge 480 --threshold .012)
+            else
+                trainer=guard
+                rollout+=(--contrast response)
+            fi
+            stage=battle ;;
         *) echo "Unsupported stage $stage" >&2; exit 2 ;;
     esac
+    if [[ $trainer == improve ]]; then
+        fit+=(--cache cache --seed "$seed")
+    fi
+    # Reject incompatible battle checkpoints before spending a job on rollouts.
+    if [[ $stage == battle ]]; then
+        "$py" - "$trainer" <<'PY'
+import sys
+from p3.model import load_policy
+if bool(load_policy("battle.pt").tactics) != (sys.argv[1] != "improve"):
+    raise SystemExit("Use refine or response for tactical weights, battle or positions for plain weights.")
+PY
+    fi
     # Unzipping on another host can drop the executable bit. Keep the
     # verified release read-only and give just this job its own executable.
     install -m 700 gtn-server "$job/gtn-server"
@@ -71,8 +98,8 @@ if [[ -f gtn-server ]]; then
     echo "Rollouts complete $(date -Is)"
     # A failed accelerator run must not invalidate completed simulation data.
     (cd "$job" && sha256sum "${outputs[@]}" > ROLLOUTS.sha256)
-    "$py" -m p3.improve "$job/trials.jsonl.gz" --init "$init" --cache cache --device cuda \
-        --seed "$seed" --output "$job/candidate.pt" "${fit[@]}" | tee "$job/training.json"
+    "$py" -m "p3.$trainer" "$job/trials.jsonl.gz" --init "$init" --device cuda \
+        --output "$job/candidate.pt" "${fit[@]}" | tee "$job/training.json"
     cd "$job"
     sha256sum "${outputs[@]}" training.json candidate.pt | tee SHA256SUMS
     echo "Finish $(date -Is)"

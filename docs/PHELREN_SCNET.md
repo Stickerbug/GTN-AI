@@ -44,8 +44,10 @@ python -m gtn_ai.p3.bundle --cache runs/open \
 | `decks` | 按席位和选牌顺序对齐随机数，结合实际发牌估计牌组价值，学习选牌和重抽 | 5 |
 | `battle` | 出牌并比较第二步 | 4 |
 | `positions` | 对比分数接近的动作，用后续局面辅助估值 | 5 |
+| `refine` | 在当前战术判断上继续学习主动出牌，保留已有反制策略 | 5 |
+| `response` | 只重训反制，比较同一时点响应和放弃的后果 | 5 |
 
-`decks` 需要支持 `--align-draft` 的模拟器。它和 `positions` 都会额外保存 `trials.positions.gz`。含战术比较器的战斗权重可以参与开局训练，直接更新战斗网络需从未加比较器的权重开始。
+`decks` 需要支持 `--align-draft` 的模拟器。开局和组牌训练兼容两种战斗权重。普通战斗网络用 `battle` 或 `positions`。已有战术比较器时用 `refine` 或 `response`，这两项保留基础网络。反制样本较少，默认只训练至少出现 64 次的反制牌。小样本试跑可能达不到门槛，可以合并多批模拟数据后再训练。
 
 最后两个参数为新种子起点和原局数。将下一节的提交命令替换为下面这条，再检查资源并释放作业。
 
@@ -55,7 +57,7 @@ job=$(sbatch --hold --parsable train.sbatch "$PWD/releases/$digest" opening 4000
 
 每个 CPU 进程各跑一个 Rust 模拟器。训练侧能看见对手手牌和牌堆，陪练只用公开信息。模拟完成后，用一张卡更新候选权重。结果目录同时保存 `trials.jsonl.gz`、`trials.json`、`training.json`。保留这些文件即可在本地重新训练或和其他陪练样本合并。独立评估时固定另一段权重，给受训的开局和战斗分别搭配 `--fixed-battle`、`--fixed-opening`。
 
-模拟完成后先写入 `ROLLOUTS.sha256`，即使训练中断，也可先用 `sha256sum -c ROLLOUTS.sha256` 验证模拟数据并带回本地。使用 `positions` 或 `decks` 时要连同配套的局面记录一起取回。完成训练的作业另有 `SHA256SUMS`，它同时覆盖数据、训练摘要与模型。五分钟作业先用小批量估算耗时，不能用排队时间推算可用卡时。
+模拟完成后先写入 `ROLLOUTS.sha256`，即使训练中断，也可先用 `sha256sum -c ROLLOUTS.sha256` 验证模拟数据并带回本地。`positions`、`decks`、`refine`、`response` 还要取回配套的 `trials.positions.gz`。完成训练的作业另有 `SHA256SUMS`，它同时覆盖数据、训练摘要与模型。五分钟作业先用小批量估算耗时，不能用排队时间推算可用卡时。
 
 ## 单卡验证
 
