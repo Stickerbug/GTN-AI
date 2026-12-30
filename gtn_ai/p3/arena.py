@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -26,7 +27,7 @@ except ImportError:
 
 @contextmanager
 def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
-           *, require_full=False, checkpoint=False, phase_views=False, align_draft=False):
+           *, require_full=False, checkpoint=False, phase_views=False, align_draft=False, fixed_draft=False):
     # Do not pass database paths, service configuration, or signing secrets.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
     env.update(GTN_INSTANCE="dev", TOKIO_WORKER_THREADS="1")
@@ -49,6 +50,8 @@ def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Pa
                 raise ValueError("this lab engine lacks separate round-zero views")
             if align_draft and not info.get("align_draft"):
                 raise ValueError("this lab engine lacks paired draft streams")
+            if fixed_draft and not info.get("fixed_draft"):
+                raise ValueError("this lab engine cannot re-deal fixed drafts")
             if checkpoint and (not info.get("checkpoint") or checkpoint > info.get("max_checkpoints", 1)):
                 raise ValueError(f"lab engine must support {int(checkpoint)} checkpoint(s) per game")
             yield proc, info["loadout"]["ruleset_fingerprint"]
@@ -151,6 +154,16 @@ def run(args, *, jobs=None):
     align = getattr(args, "align_draft", False)
     if align and (jobs is None or getattr(args, "stage", None) != "draft" or args.view != "a"):
         raise ValueError("aligned draws are for single-seat draft trials only")
+    path = getattr(args, "fixed_drafts", None)
+    fixed = None
+    if path is not None:
+        if jobs is not None or args.output or args.games or args.sample_a or args.sample_b:
+            raise ValueError("fixed drafts are only for greedy paired evaluation")
+        with path.open("rb") as file:
+            fixed = [decode_batch(line) for line in file]
+        if len(fixed) != n or any(not isinstance(pair, list) or len(pair) != 2
+                                  or not all(isinstance(d, dict) for d in pair) for pair in fixed):
+            raise ValueError("expected one pair of fixed drafts per seed")
     if jobs is None:
         jobs = (Episode(seed, side) for seed in range(args.seed, args.seed + n)
                 for side in ((seed % 2,) if args.games else (0, 1)))
@@ -167,6 +180,9 @@ def run(args, *, jobs=None):
         command = ep.start(view, opening)
         if align:
             command["align_draft"] = True
+        if fixed is not None:
+            # Keep lineups and deal fixed. The policies, not the decks, swap seats.
+            command["fixed_draft"] = fixed[ep.seed - args.seed]
         return command
 
     commands = [begin(ep) for ep in episodes]
@@ -186,7 +202,8 @@ def run(args, *, jobs=None):
         for _ in range(min(args.workers, size)):
             proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key,
                                                   require_full=view != "none", phase_views=opening is not None,
-                                                  checkpoint=getattr(args, "checkpoint", False), align_draft=align))
+                                                  checkpoint=getattr(args, "checkpoint", False), align_draft=align,
+                                                  fixed_draft=fixed is not None))
             if workers and fp != fingerprint:
                 raise ValueError("inconsistent game versions")
             fingerprint = fp
@@ -296,6 +313,8 @@ def run(args, *, jobs=None):
     result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
     if opening is not None:
         result["opening_view"] = opening
+    if fixed is not None:
+        result["drafts_sha256"] = hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
     if getattr(args, "by_seed", False) and not errors:
         result["scores"] = [sum(scores[i]) / 2 for i in range(args.seed, args.seed + n)]
     return result
@@ -313,6 +332,8 @@ def main():
         parser.add_argument("--sample-" + side, action="store_true", help="sample PPO actions")
     parser.add_argument("--shared-opening", action="store_true",
                         help="evaluate only battle play, both sides draft and mulligan with baseline")
+    parser.add_argument("--fixed-drafts", type=Path,
+                        help="eval JSONL, one pair of {event,cards,edit?} per seed, dealt by the lab")
     parser.add_argument("--view", choices=("a", "both", "none"), default="a",
                         help="which policy sees the opponent's cards; both is evaluation-only")
     parser.add_argument("--opening-view", choices=("a", "both", "none"),
