@@ -98,6 +98,14 @@ python -m gtn_ai.p3.panel --balance opponents.jsonl groups.jsonl balanced --min-
 
 输入为每人每局一副原始牌组，分组用两列编号。工具对同一个人的每副牌重复相同次数，直到每人至少有指定数量的换座对。用输出的总对数和 `balanced/opponents.jsonl` 跑两版，保持相同的新种子范围，再用 `balanced/groups.jsonl` 分析。命令的种子只控制排列顺序。重复发牌可以减小起手牌的影响，不能增加独立玩家或原始牌组的数量。
 
+要检查升级收益是否取决于陪练，给两种陪练各跑一次旧版和新版。同一批的四次评估共用牌组顺序、换座种子和视野。
+
+```bash
+python -m gtn_ai.p3.panel --cross old-a.json new-a.json old-b.json new-b.json groups.jsonl
+```
+
+`first` 和 `second` 分别列出对两种陪练的变化。`interaction` 先在同一个种子上计算两次升级的得分差，再用第二种减第一种。正数表示升级在第二种陪练上收益更大。多个批次可重复传入 `--cross`，种子范围互不重叠，分组编号跨批次保持一致。陪练行为与真实玩家仍会有差异，不能据此推算真人胜率。
+
 ## 持续改进
 
 ### 配对试验与训练

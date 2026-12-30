@@ -103,7 +103,7 @@ def balance(drafts, groups, minimum, seed):
     return [(entries[key], key) for key in order]
 
 
-def controlled(old, new, groups):
+def _lineup_scores(old, new, groups):
     """Compare controlled deals separately. Repeated draws share one original game.
 
     A row is a local game index or [game index, opposing seat owner's index].
@@ -119,6 +119,48 @@ def controlled(old, new, groups):
     actors = bool(groups) and isinstance(groups[0], list)
     if actors and not old.get("opponent_drafts"):
         raise ValueError("player weighting requires a fixed opposing lineup")
+    return before, after
+
+
+def controlled(old, new, groups):
+    """Compare two models against one opponent on the same historical deals."""
+    return _grouped(groups, *_lineup_scores(old, new, groups))
+
+
+def crossover(batches):
+    """Measure the effect of changing opponent on the improvement, paired within deal."""
+    streams = [[], [], [], []]
+    groups, seen, runs = [], set(), set()
+    for a, b, c, d, labels in batches:
+        x, y = _lineup_scores(a, b, labels)
+        z, w = _lineup_scores(c, d, labels)
+        if (any(a[k] != c[k] for k in ("seed", "full_view", "fingerprint", "drafts_sha256"))
+                or a.get("opponent_drafts") != c.get("opponent_drafts")
+                or a["policies"][0] != c["policies"][0] or b["policies"][0] != d["policies"][0]
+                or a["policies"][1] == c["policies"][1]):
+            raise ValueError("change only the opponent, keeping deals and both models fixed")
+        runs.add((a["fingerprint"], a["full_view"], bool(a.get("opponent_drafts")),
+                  a["policies"][0], b["policies"][0], a["policies"][1], c["policies"][1]))
+        seeds = range(a["seed"], a["next_seed"])
+        if len(runs) != 1 or not seen.isdisjoint(seeds):
+            raise ValueError("use consistent models, opponents, rules and visibility with disjoint seeds")
+        seen.update(seeds)
+        groups.extend(labels)
+        for dest, series in zip(streams, (x, y, z, w), strict=True):
+            dest.extend(series)
+    if not groups:
+        raise ValueError("no matched deals")
+    a, b, c, d = streams
+    # Subtract within seed before aggregating. The two changes share the
+    # same hands and cannot be treated as independent measurements.
+    first = [v - u for u, v in zip(a, b, strict=True)]
+    second = [v - u for u, v in zip(c, d, strict=True)]
+    return dict(first=_grouped(groups, a, b), second=_grouped(groups, c, d),
+                interaction=_grouped(groups, first, second))
+
+
+def _grouped(groups, before, after):
+    actors = isinstance(groups[0], list)
     games = defaultdict(list)
     for item, a, b in zip(groups, before, after, strict=True):
         games[_group(item, actors)].append((a, b))
@@ -157,7 +199,7 @@ def controlled(old, new, groups):
                     sources_per_group=[min(counts.values()), max(counts.values())],
                     pairs_per_group=[min(draws.values()), max(draws.values())])
 
-    result = dict(pairs=pairs, by_game=report(0))
+    result = dict(pairs=len(groups), by_game=report(0))
     if actors:
         result["by_player"] = report(1)
     return result
@@ -170,6 +212,9 @@ def main():
                       metavar=("FAMILY", "BEFORE", "AFTER"), help="arena JSON reports with --by-seed")
     mode.add_argument("--lineups", nargs=3, type=Path, metavar=("BEFORE", "AFTER", "GROUPS"),
                       help="controlled arena reports, plus one anonymous group per seed in JSONL")
+    mode.add_argument("--cross", nargs=5, type=Path, action="append",
+                      metavar=("OLD_A", "NEW_A", "OLD_B", "NEW_B", "GROUPS"),
+                      help="does the change in score depend on the opposing policy?")
     mode.add_argument("--balance", nargs=3, type=Path, metavar=("DRAFTS", "GROUPS", "OUT"),
                       help="allocate redeals from original opposing decks and anonymous [game, player] pairs")
     parser.add_argument("--min-pairs", type=int, help="minimum paired redeals per player for --balance")
@@ -190,11 +235,15 @@ def main():
         return
     if args.min_pairs is not None or args.seed is not None:
         parser.error("--min-pairs and --seed require --balance")
-    if args.lineups:
-        before, after, path = args.lineups
+
+    def load(files):
+        *reports, path = files
         with path.open() as groups:
-            results = controlled(json.loads(before.read_bytes()), json.loads(after.read_bytes()),
-                                 [json.loads(line) for line in groups])
+            labels = [json.loads(line) for line in groups]
+        return [json.loads(f.read_bytes()) for f in reports] + [labels]
+
+    if args.lineups or args.cross:
+        results = controlled(*load(args.lineups)) if args.lineups else crossover(map(load, args.cross))
         print(json.dumps(results, indent=2))
         return
     pairs = [(kind, json.loads(Path(old).read_bytes()), json.loads(Path(new).read_bytes()))
