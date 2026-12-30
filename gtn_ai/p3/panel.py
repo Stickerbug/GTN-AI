@@ -5,11 +5,11 @@ import argparse
 import json
 import math
 import statistics
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 
-def _series(record):
+def _series(record, *, lineups=False):
     n = record["pairs"]
     scores = record["scores"]
     if (n < 2 or record["errors"] or len(scores) != n or record["games"] != 2 * n
@@ -17,7 +17,7 @@ def _series(record):
             or any(x not in (0., .25, .5, .75, 1.) for x in scores)
             or not math.isclose(statistics.fmean(scores), record["score"], abs_tol=1e-9)):
         raise ValueError("incomplete paired arena scores")
-    if "drafts_sha256" in record or record["shared_opening"] or "opening_view" in record:
+    if ("drafts_sha256" in record) != lineups or record["shared_opening"] or "opening_view" in record:
         raise ValueError("evaluate controlled openings separately from full matches")
     return scores
 
@@ -73,11 +73,76 @@ def compare(matches):
                 family_intervals=intervals, opponents=details, seeds=len(overall))
 
 
+def controlled(old, new, groups):
+    """Compare controlled deals separately. Repeated draws share one original game.
+
+    A row is a local game index or [game index, opposing seat owner's index].
+    No group identities or per-player scores are included in the output.
+    """
+    pairs = old["pairs"]
+    match = ("seed", "pairs", "full_view", "fingerprint", "drafts_sha256")
+    if (len(groups) != pairs or old["policies"][1] != new["policies"][1]
+            or old.get("opponent_drafts") != new.get("opponent_drafts")
+            or not old.get("drafts_sha256") or any(old[k] != new[k] for k in match)):
+        raise ValueError("expected identical paired deals, rules, opposing policy and one group per seed")
+    before, after = _series(old, lineups=True), _series(new, lineups=True)
+    actors = bool(groups) and isinstance(groups[0], list)
+    if actors and not old.get("opponent_drafts"):
+        raise ValueError("player weighting requires a fixed opposing lineup")
+    games = defaultdict(list)
+    for item, a, b in zip(groups, before, after, strict=True):
+        ids = item if actors else [item]
+        if (not isinstance(ids, list) or len(ids) != (2 if actors else 1)
+                or any(type(x) is not int or x < 0 for x in ids)):
+            raise ValueError("use local nonnegative indices with one consistent grouping format")
+        games[tuple(ids)].append((a, b))
+
+    # Average redeals first, so a heavily sampled lineup gains no extra weight.
+    rows = []
+    for key, scores in games.items():
+        a, b = zip(*scores)
+        rows.append((key, statistics.fmean(a), statistics.fmean(b)))
+
+    def report(by):
+        counts = Counter(key[by] for key, _, _ in rows)
+        scale = {k: 1 / (n * len(counts)) for k, n in counts.items()}
+        base = sum(scale[k[by]] * a for k, a, _ in rows)
+        final = sum(scale[k[by]] * b for k, _, b in rows)
+        delta = final - base
+        # Report sensitivity to each source of dependence separately.
+        intervals = {}
+        for i, axis in enumerate(("game", "player") if actors else ("game",)):
+            influence = Counter()
+            for key, a, b in rows:
+                influence[key[i]] += scale[key[by]] * (b - a - delta)
+            n = len(influence)
+            if n < 2:
+                raise ValueError("need at least two distinct groups")
+            correction = math.sqrt(n / (n - 1))
+            intervals[axis] = _interval(delta, {k: v * correction for k, v in influence.items()})
+        return dict(groups=len(counts), before=base, after=final, change=delta, intervals=intervals)
+
+    result = dict(pairs=pairs, by_game=report(0))
+    if actors:
+        result["by_player"] = report(1)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--match", required=True, action="append", nargs=3,
-                        metavar=("FAMILY", "BEFORE", "AFTER"), help="arena JSON reports with --by-seed")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--match", action="append", nargs=3,
+                      metavar=("FAMILY", "BEFORE", "AFTER"), help="arena JSON reports with --by-seed")
+    mode.add_argument("--lineups", nargs=3, type=Path, metavar=("BEFORE", "AFTER", "GROUPS"),
+                      help="controlled arena reports, plus one anonymous group per seed in JSONL")
     args = parser.parse_args()
+    if args.lineups:
+        before, after, path = args.lineups
+        with path.open() as groups:
+            results = controlled(json.loads(before.read_bytes()), json.loads(after.read_bytes()),
+                                 [json.loads(line) for line in groups])
+        print(json.dumps(results, indent=2))
+        return
     pairs = [(kind, json.loads(Path(old).read_bytes()), json.loads(Path(new).read_bytes()))
              for kind, old, new in args.match]
     print(json.dumps(compare(pairs), indent=2))
