@@ -103,28 +103,31 @@ def balance(drafts, groups, minimum, seed):
     return [(entries[key], key) for key in order]
 
 
-def _lineup_scores(old, new, groups):
-    """Compare controlled deals separately. Repeated draws share one original game.
+def _paired_scores(old, new, groups):
+    """Keep complete games separate from recorded lineups.
 
     A row is a local game index or [game index, opposing seat owner's index].
     No group identities or per-player scores are included in the output.
+    With no grouping file, both policies must draft from scratch.
     """
-    pairs = old["pairs"]
-    match = ("seed", "pairs", "full_view", "fingerprint", "drafts_sha256")
-    if (len(groups) != pairs or old["policies"][1] != new["policies"][1]
+    fixed = groups is not None
+    if fixed and (len(groups) != old["pairs"] or not old.get("drafts_sha256")
+                  or old["drafts_sha256"] != new.get("drafts_sha256")):
+        raise ValueError("expected identical lineups and one group per seed")
+    if (old["policies"][1] != new["policies"][1]
             or old.get("opponent_drafts") != new.get("opponent_drafts")
-            or not old.get("drafts_sha256") or any(old[k] != new[k] for k in match)):
-        raise ValueError("expected identical paired deals, rules, opposing policy and one group per seed")
-    before, after = _series(old, lineups=True), _series(new, lineups=True)
-    actors = bool(groups) and isinstance(groups[0], list)
-    if actors and not old.get("opponent_drafts"):
+            or any(old[k] != new[k] for k in ("seed", "pairs", "full_view", "fingerprint"))):
+        raise ValueError("expected identical seeds, rules, visibility and opponent")
+    if groups and isinstance(groups[0], list) and not old.get("opponent_drafts"):
         raise ValueError("player weighting requires a fixed opposing lineup")
-    return before, after
+    return _series(old, lineups=fixed), _series(new, lineups=fixed)
 
 
 def controlled(old, new, groups):
     """Compare two models against one opponent on the same historical deals."""
-    return _grouped(groups, *_lineup_scores(old, new, groups))
+    if groups is None:
+        raise ValueError("expected groups for a controlled comparison")
+    return _grouped(groups, *_paired_scores(old, new, groups))
 
 
 def crossover(batches):
@@ -132,27 +135,28 @@ def crossover(batches):
     streams = [[], [], [], []]
     groups, seen, runs = [], set(), set()
     for a, b, c, d, labels in batches:
-        x, y = _lineup_scores(a, b, labels)
-        z, w = _lineup_scores(c, d, labels)
-        if (any(a[k] != c[k] for k in ("seed", "full_view", "fingerprint", "drafts_sha256"))
+        x, y = _paired_scores(a, b, labels)
+        z, w = _paired_scores(c, d, labels)
+        if (any(a[k] != c[k] for k in ("seed", "pairs", "full_view", "fingerprint"))
+                or a.get("drafts_sha256") != c.get("drafts_sha256")
                 or a.get("opponent_drafts") != c.get("opponent_drafts")
                 or a["policies"][0] != c["policies"][0] or b["policies"][0] != d["policies"][0]
                 or a["policies"][1] == c["policies"][1]):
             raise ValueError("change only the opponent, keeping deals and both models fixed")
-        runs.add((a["fingerprint"], a["full_view"], bool(a.get("opponent_drafts")),
+        runs.add((a["fingerprint"], a["full_view"], labels is None, bool(a.get("opponent_drafts")),
                   a["policies"][0], b["policies"][0], a["policies"][1], c["policies"][1]))
         seeds = range(a["seed"], a["next_seed"])
         if len(runs) != 1 or not seen.isdisjoint(seeds):
             raise ValueError("use consistent models, opponents, rules and visibility with disjoint seeds")
         seen.update(seeds)
-        groups.extend(labels)
+        groups.extend(seeds if labels is None else labels)
         for dest, series in zip(streams, (x, y, z, w), strict=True):
             dest.extend(series)
     if not groups:
         raise ValueError("no matched deals")
     a, b, c, d = streams
     # Subtract within seed before aggregating. The two changes share the
-    # same hands and cannot be treated as independent measurements.
+    # same starting randomness and are not independent measurements.
     first = [v - u for u, v in zip(a, b, strict=True)]
     second = [v - u for u, v in zip(c, d, strict=True)]
     return dict(first=_grouped(groups, a, b), second=_grouped(groups, c, d),
@@ -215,6 +219,9 @@ def main():
     mode.add_argument("--cross", nargs=5, type=Path, action="append",
                       metavar=("OLD_A", "NEW_A", "OLD_B", "NEW_B", "GROUPS"),
                       help="does the change in score depend on the opposing policy?")
+    mode.add_argument("--cross-seeds", nargs=4, type=Path, action="append",
+                      metavar=("OLD_A", "NEW_A", "OLD_B", "NEW_B"),
+                      help="compare two opponents on common seeds with both sides drafting")
     mode.add_argument("--balance", nargs=3, type=Path, metavar=("DRAFTS", "GROUPS", "OUT"),
                       help="allocate redeals from original opposing decks and anonymous [game, player] pairs")
     parser.add_argument("--min-pairs", type=int, help="minimum paired redeals per player for --balance")
@@ -236,14 +243,19 @@ def main():
     if args.min_pairs is not None or args.seed is not None:
         parser.error("--min-pairs and --seed require --balance")
 
-    def load(files):
-        *reports, path = files
-        with path.open() as groups:
-            labels = [json.loads(line) for line in groups]
-        return [json.loads(f.read_bytes()) for f in reports] + [labels]
+    def load(files, *, grouped=True):
+        labels = None
+        if grouped:
+            *files, path = files
+            with path.open() as groups:
+                labels = [json.loads(line) for line in groups]
+        return [json.loads(f.read_bytes()) for f in files] + [labels]
 
-    if args.lineups or args.cross:
-        results = controlled(*load(args.lineups)) if args.lineups else crossover(map(load, args.cross))
+    if args.lineups or args.cross or args.cross_seeds:
+        if args.lineups:
+            results = controlled(*load(args.lineups))
+        else:
+            results = crossover(load(files, grouped=bool(args.cross)) for files in args.cross or args.cross_seeds)
         print(json.dumps(results, indent=2))
         return
     pairs = [(kind, json.loads(Path(old).read_bytes()), json.loads(Path(new).read_bytes()))

@@ -106,6 +106,14 @@ python -m gtn_ai.p3.panel --cross old-a.json new-a.json old-b.json new-b.json gr
 
 `first` 和 `second` 分别列出对两种陪练的变化。`interaction` 先在同一个种子上计算两次升级的得分差，再用第二种减第一种。正数表示升级在第二种陪练上收益更大。多个批次可重复传入 `--cross`，种子范围互不重叠，分组编号跨批次保持一致。陪练行为与真实玩家仍会有差异，不能据此推算真人胜率。
 
+如果双方都自己组牌，在四份带 `--by-seed` 的完整对局报告上使用同样的比较。
+
+```bash
+python -m gtn_ai.p3.panel --cross-seeds old-a.json new-a.json old-b.json new-b.json
+```
+
+四场实验使用相同的种子范围、视野和规则。每个种子交换座位后只计一对。与 `--cross` 不同，初始随机数相同仍可能选出不同的牌组，因此这里衡量的是从选牌到战斗的整体变化。若要单独比较出牌，请固定双方牌组。多批数据可重复传入 `--cross-seeds`，批次间的种子不可重叠。
+
 ## 持续改进
 
 ### 配对试验与训练
