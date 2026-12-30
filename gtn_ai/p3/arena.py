@@ -170,6 +170,15 @@ def run(args, *, jobs=None):
             elif name in ("baseline", "random-draft"):
                 if sample:
                     raise ValueError("sample requires a neural policy")
+            elif name.startswith("p3-onnx:"):
+                from .runtime import OnnxPolicy
+                if sample:
+                    raise ValueError("use the sampling checkpoint for training")
+                if name not in models:
+                    model = OnnxPolicy(name.split(":", 1)[1])
+                    if model.ruleset_fingerprint != fingerprint:
+                        raise ValueError("ONNX and arena rules differ")
+                    models[name] = model
             elif name not in models:
                 from .model import load_policy
                 model = load_policy(name, device=args.device)
@@ -252,7 +261,7 @@ def main():
     parser.add_argument("--public-key", type=Path, help="require pack signatures using this public key")
     for side in ("a", "b"):
         parser.add_argument("--policy-" + side, default="baseline",
-                            help="baseline, random-draft, v24:ONNX, v24-random:ONNX or P3 .pt")
+                            help="baseline, random-draft, v24:ONNX, v24-random:ONNX, p3-onnx:ONNX or P3 .pt")
         parser.add_argument("--sample-" + side, action="store_true", help="sample PPO actions")
     parser.add_argument("--shared-opening", action="store_true",
                         help="evaluate only battle play, both sides draft and mulligan with baseline")

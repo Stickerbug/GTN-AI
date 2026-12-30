@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 from pathlib import Path
 
@@ -30,21 +31,53 @@ class SingleSeat(torch.nn.Module):
         return logits[0], value
 
 
-def export(policy, rows, output):
-    args = inputs(rows[0])
+def trace(policy, example):
+    args = inputs(example)
     buffer = io.BytesIO()
     torch.onnx.export(SingleSeat(policy.net).eval(), tuple(torch.from_numpy(x) for x in args.values()),
                       buffer, input_names=list(args), output_names=["logits", "value"],
                       opset_version=18, dynamo=False, dynamic_axes={
                           name: {0: "options" if name in ("actions", "logits") else "tokens"}
                           for name in [*args, "logits"]})
-    model = onnx.load_model_from_string(buffer.getvalue())
-    onnx.helper.set_model_props(model, dict(format=FORMAT, ruleset_fingerprint=policy.fingerprint,
-                                           opponent_view=policy.opponent_view, digest=policy.digest))
+    return onnx.load_model_from_string(buffer.getvalue())
+
+
+def route_opening(model, setup):
+    # Both branches capture the same input tensors. Only the selected network runs.
+    def branch(graph, prefix):
+        body = onnx.compose.add_prefix_graph(graph, prefix, rename_inputs=False)
+        del body.input[:]
+        return body
+
+    gate = onnx.helper.make_node("If", ["pregame"], ["logits", "value"],
+                                 then_branch=branch(setup.graph, "setup_"),
+                                 else_branch=branch(model.graph, "battle_"))
+    phase = onnx.helper.make_tensor_value_info("pregame", onnx.TensorProto.BOOL, [])
+    model.graph.CopyFrom(onnx.helper.make_graph([gate], "phelren", [*model.graph.input, phase],
+                                               model.graph.output))
+
+
+def export(policy, rows, output, opening=None):
+    model = trace(policy, rows[0])
+    meta = dict(format=FORMAT, ruleset_fingerprint=policy.fingerprint,
+                opponent_view=policy.opponent_view, digest=policy.digest)
+    reference = policy.predict(rows)
+    if opening:
+        if opening.fingerprint != policy.fingerprint or opening.opponent_view != policy.opponent_view:
+            raise ValueError("opening and battle models must have the same rules and view")
+        ids = [i for i, row in enumerate(rows) if row["observation"]["round"] == 0]
+        if not 0 < len(ids) < len(rows):
+            raise ValueError("verification needs both opening and battle decisions")
+        route_opening(model, trace(opening, rows[ids[0]]))
+        for i, pred in zip(ids, opening.predict([rows[i] for i in ids]), strict=True):
+            reference[i] = pred
+        digest = hashlib.sha256((opening.digest + policy.digest).encode()).hexdigest()
+        meta.update(opening_digest=opening.digest, battle_digest=policy.digest, digest=digest)
+    onnx.helper.set_model_props(model, meta)
     onnx.checker.check_model(model)
     blob = model.SerializeToString()
     cpu = OnnxPolicy(blob)
-    for row, (logits, value) in zip(rows, policy.predict(rows), strict=True):
+    for row, (logits, value) in zip(rows, reference, strict=True):
         actual, head = cpu.scores(row)
         np.testing.assert_allclose(actual, logits, rtol=2e-5, atol=2e-5)
         np.testing.assert_allclose(head, value, rtol=2e-5, atol=2e-5)
@@ -57,6 +90,7 @@ def export(policy, rows, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--opening", type=Path, help="optional specialist for all round-zero menus")
     parser.add_argument("--verify", required=True, type=Path, help="Rust arena trajectory")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -69,7 +103,7 @@ def main():
     rows = rows[:256]
     if not rows or len({len(row["legal_actions"]) for row in rows}) < 2:
         parser.error("need multiple menu lengths for parity testing")
-    export(policy, rows, args.output)
+    export(policy, rows, args.output, load_policy(args.opening) if args.opening else None)
     print(f"{args.output}: checked {len(rows)} Rust decisions, rules {policy.fingerprint}")
 
 

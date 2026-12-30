@@ -33,17 +33,27 @@ class OnnxPolicy:
             raise ValueError("not a versioned Phelren 3 model")
         self.ruleset_fingerprint = meta["ruleset_fingerprint"]
         self.opponent_view = meta.get("opponent_view", "public")
-        self.name = "phelren-3-" + meta["digest"][:12]
+        self.digest = meta["digest"]
+        self.name = "phelren-3-" + self.digest[:12]
+        self.split = "opening_digest" in meta
 
     def scores(self, row):
         if opponent_view(row["observation"]) != self.opponent_view:
             raise ValueError("observation does not match the policy's opponent view")
         if rules(row) != self.ruleset_fingerprint:
             raise ValueError("policy was trained on a different ruleset")
-        logits, value = self.session.run(["logits", "value"], inputs(row))
+        feed = inputs(row)
+        if self.split:
+            feed["pregame"] = np.asarray(row["observation"]["round"] == 0)
+        logits, value = self.session.run(["logits", "value"], feed)
         if logits.shape != (len(row["legal_actions"]),) or not np.isfinite(logits).all():
             raise ValueError("invalid scores")
         return logits, float(value.item())
+
+    def predict(self, rows):
+        for row in rows:
+            logits, value = self.scores(row)
+            yield logits.tolist(), value
 
     def select_action(self, observation, legal_actions):
         row = dict(observation=observation, legal_actions=[a.to_dict() for a in legal_actions])

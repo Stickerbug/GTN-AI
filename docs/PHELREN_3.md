@@ -100,3 +100,16 @@ python -m gtn_ai.inference_server --policy "p3-onnx:runs/seed.onnx" --host 127.0
 离线包内含最小训练代码、缓存、校验表和说明。制作 PPO 包时同时提供 `--init` 和对应采样缓存。设备使用配套 PyTorch，先验证算子、数值一致性和完整训练耗时。探针的单批驻卡吞吐不等于整套数据生成与训练吞吐。打包命令不会连接超算或提交作业。华中一区 BW-1 使用[单卡环境和 Slurm 脚本](PHELREN_SCNET.md)。
 
 导出使用本地 PyTorch 和 `p3-export` 依赖，在独立菜单上比对分数、价值与动作后写入 ONNX。贪心决策将距最高分不超过 0.00002 的动作按菜单顺序取首项，避免重复牌的浮点舍入误差让两端选中不同槽位。随机采样仍按原始分数计算。推理只需 `p3-runtime`。健康接口返回 `pregame`、`opponent_view`、模型标识及规则指纹。游戏服仍需显式切换，任意训练或评估命令都不会部署。
+
+若两条训练路线分别擅长组牌和战斗，可将两个规则及视角相同的权重打包进一个 ONNX。开局包括选择事件、组牌、子选及换牌。第一回合起切换到战斗模型。两个网络驻留内存，每次决策只执行一条分支。继续训练时仍分别使用原始 `.pt`。先对两份单模型各自换座复测，再以同一固定对手检查整体表现。
+
+```bash
+python -m gtn_ai.p3.export runs/battle.pt --opening runs/draft.pt \
+  --verify runs/check.jsonl.gz --output runs/split.onnx
+python -m gtn_ai.p3.arena "${A[@]}" --policy-a p3-onnx:runs/split.onnx \
+  --policy-b runs/battle.pt --view both --pairs 500 --seed 600001
+python -m gtn_ai.p3.arena "${A[@]}" --policy-a p3-onnx:runs/split.onnx \
+  --policy-b baseline --view a --pairs 500 --seed 601001
+```
+
+直接使用 `p3-onnx:` 会走与服务相同的 CPU 推理代码。它只接受和导出时相同的视角，不做随机采样。若需做遮挡对照，使用同一份 PyTorch 权重在离线引擎中实验。
