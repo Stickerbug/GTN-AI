@@ -95,8 +95,10 @@ class Ranker(nn.Module):
         peak = revised.amax(-1, keepdim=True)
         gap = peak - revised
         merit = self.gain(context[:, None, :], moves - best, key, kinds) - self.gap_penalty * gap
-        merit = merit.masked_fill(~other | (gap > self.wide_margin), -1e9)
-        chosen = (slots == merit.argmax(-1, keepdim=True)) & (merit > self.threshold)
+        # A different batch shape can shift otherwise identical copies by
+        # one float step. Break near-ties in menu order, only among eligible moves.
+        eligible = other & (gap <= self.wide_margin) & (merit > self.threshold)
+        chosen = eligible & (slots == self._pick(merit.masked_fill(~eligible, -1e9)))
         return torch.where(chosen, peak + 1, revised)
 
     def _respond(self, scores, roles, features):
