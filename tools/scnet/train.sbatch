@@ -17,7 +17,7 @@ job="$root/runs/${SLURM_JOB_ID:?}"
 mkdir "$job"
 type module >/dev/null 2>&1 || source /etc/profile.d/modules.sh
 module purge
-module load compiler/dtk/26.10 mpi/openmpi/openmpi-4.1.5-gcc9.3.0
+module load compiler/dtk/26.10 mpi/openmpi/5.0.3/gcc-8.5.0/shca
 set -u
 export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
@@ -29,6 +29,7 @@ if [[ ! -x "$py" ]]; then
 fi
 cd "${1:?expected extracted training bundle}"
 echo "Start $(date -Is) job=$SLURM_JOB_ID queue=$SLURM_JOB_PARTITION"
+echo "Visible devices HIP=${HIP_VISIBLE_DEVICES:-unset} ROCR=${ROCR_VISIBLE_DEVICES:-unset} CUDA=${CUDA_VISIBLE_DEVICES:-unset}"
 sha256sum --quiet -c SHA256SUMS
 # Reuse one interpreter and DCU context. Avoid importing torch from the
 # shared filesystem three times for a short run.

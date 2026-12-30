@@ -6,7 +6,8 @@ root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
 mkdir -p bundles releases packages runs
 type module >/dev/null 2>&1 || source /etc/profile.d/modules.sh
-module load compiler/dtk/26.10 mpi/openmpi/openmpi-4.1.5-gcc9.3.0
+module purge
+module load compiler/dtk/26.10 mpi/openmpi/5.0.3/gcc-8.5.0/shca
 set -u
 export PYTHONNOUSERSITE=1
 unset PYTHONPATH PYTHONHOME
@@ -35,8 +36,11 @@ echo "$digest  $wheel" | sha256sum -c -
 "$py" -m pip --disable-pip-version-check install --no-deps --no-index --no-cache-dir --no-compile "$wheel"
 "$py" -m pip check
 "$py" -m pip freeze > packages/installed.txt
-ldd env-dtk2610/lib/python3.12/site-packages/torch/_C.*.so > packages/runtime-libs.txt
-if grep 'not found' packages/runtime-libs.txt; then
-    echo "Missing shared libraries. Check DTK and OpenMPI before scheduling." >&2
+# Resolve extension symbols too. The 4.x MPI library has the right soname
+# but lacks MPIX_Query_rocm_support. Supply CPython only to this linker check.
+LD_PRELOAD=/usr/local/python3.12/lib/libpython3.12.so.1.0 \
+    ldd -r env-dtk2610/lib/python3.12/site-packages/torch/_C.*.so > packages/runtime-libs.txt 2>&1
+if grep -E 'not found|undefined symbol' packages/runtime-libs.txt; then
+    echo "Unresolved symbols or libraries. Check DTK and OpenMPI before scheduling." >&2
     exit 1
 fi

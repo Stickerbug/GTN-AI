@@ -4,9 +4,9 @@
 
 ## 准备
 
-当前环境使用 Sugon OS 8.9、Python 3.12、DTK 26.10、OpenMPI 4.1.5 和海光适配的 PyTorch 2.11。安装脚本只写当前目录的虚拟环境、软件包和运行目录，不改登录配置。环境已安装时跳过这一步。
+当前环境使用 Sugon OS 8.9、Python 3.12、DTK 26.10、OpenMPI 5.0.3 和海光适配的 PyTorch 2.11。安装脚本只写当前目录的虚拟环境、软件包和运行目录，不改登录配置。环境已安装且已通过检查时跳过这一步。
 
-单卡模式也需要加载 OpenMPI，海光 PyTorch 动态链接了 `libmpi.so.40`。准备脚本会检查扩展依赖。
+单卡模式也需要加载 OpenMPI。海光 PyTorch 依赖 `libmpi.so.40` 中的 `MPIX_Query_rocm_support`，已确认 4.1.5 缺少该符号。准备脚本用 `ldd -r` 逐项检查扩展依赖和符号，结果保存在 `packages/runtime-libs.txt`。
 
 ```bash
 cd ~/phelren3
