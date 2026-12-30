@@ -1,20 +1,28 @@
 """Single-seat inference with the same policy features. The runtime needs no torch."""
 from __future__ import annotations
 
+import json
+
 import numpy as np
 
 from .features import FORMAT, greedy_index, menu_features, opponent_view, rules
 
 
-def inputs(row):
+def inputs(row, labels=None):
     ids, weights, indices = [], [], []
-    for index, bag in enumerate(menu_features(row)):
+    groups = [] if labels is not None else None
+    for index, bag in enumerate(menu_features(row, groups)):
         for key, weight in bag:
             ids.append(key)
             weights.append(weight)
             indices.append(index)
-    return dict(ids=np.asarray(ids, dtype=np.int64), weights=np.asarray(weights, dtype=np.float32),
-                indices=np.asarray(indices, dtype=np.int64), actions=np.arange(1, 1 + len(row["legal_actions"]), dtype=np.int64))
+    feed = dict(ids=np.asarray(ids, dtype=np.int64), weights=np.asarray(weights, dtype=np.float32),
+                indices=np.asarray(indices, dtype=np.int64),
+                actions=np.arange(1, 1 + len(row["legal_actions"]), dtype=np.int64))
+    if labels is not None:
+        from . import tactics
+        feed.update(tactics.inputs(row, labels, groups))
+    return feed
 
 
 class OnnxPolicy:
@@ -34,13 +42,19 @@ class OnnxPolicy:
         self.digest = meta["digest"]
         self.name = "phelren-3-" + self.digest[:12]
         self.split = "opening_digest" in meta
+        self.labels = None
+        if "tactical_labels" in meta:
+            keys = json.loads(meta["tactical_labels"])
+            self.labels = {tuple(key): i for i, key in enumerate(keys)}
+            if not self.split or self.opponent_view != "full" or len(keys) != len(self.labels):
+                raise ValueError("invalid tactical model metadata")
 
     def scores(self, row):
         if opponent_view(row["observation"]) != self.opponent_view:
             raise ValueError("observation does not match the policy's opponent view")
         if rules(row) != self.ruleset_fingerprint:
             raise ValueError("policy was trained on a different ruleset")
-        feed = inputs(row)
+        feed = inputs(row, self.labels)
         if self.split:
             feed["pregame"] = np.asarray(row["observation"]["round"] == 0)
         logits, value = self.session.run(["logits", "value"], feed)

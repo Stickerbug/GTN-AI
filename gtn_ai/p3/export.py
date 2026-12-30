@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 from pathlib import Path
 
 import numpy as np
@@ -16,28 +17,28 @@ from .train import episodes
 
 
 class SingleSeat(torch.nn.Module):
-    def __init__(self, net):
+    def __init__(self, policy):
         super().__init__()
-        self.net = net
+        self.net, self.ranker = policy.net, policy.ranker
 
-    def forward(self, ids, weights, indices, actions):
+    def forward(self, ids, weights, indices, actions, *extra):
         # Dynamic, weighted segmented sum; no padded [menu, max_features, d] tensor.
         x = self.net.emb.weight[ids] * weights[:, None]
         features = x.new_zeros((actions.shape[0] + 1, x.shape[1])).scatter_add(
             0, indices[:, None].expand_as(x), x)
         logits, value = self.net.score_features(
             features, actions.new_zeros(1), actions[None, :], torch.ones_like(actions[None, :], dtype=torch.bool))
-        return logits[0], value
+        return (self.ranker(logits[0], *extra) if self.ranker is not None else logits[0]), value
 
 
 def trace(policy, example):
-    args = inputs(example)
+    args = inputs(example, policy.ranker.labels if policy.ranker is not None else None)
     buffer = io.BytesIO()
-    torch.onnx.export(SingleSeat(policy.net).eval(), tuple(torch.from_numpy(x) for x in args.values()),
+    torch.onnx.export(SingleSeat(policy).eval(), tuple(torch.from_numpy(x) for x in args.values()),
                       buffer, input_names=list(args), output_names=["logits", "value"],
                       opset_version=18, dynamo=False, dynamic_axes={
-                          name: {0: "options" if name in ("actions", "logits") else "tokens"}
-                          for name in [*args, "logits"]})
+                          name: {0: "options" if name in ("actions", "logits", "moves", "kinds", "groups") else "tokens"}
+                          for name in [*args, "logits"] if name != "context"})
     return onnx.load_model_from_string(buffer.getvalue())
 
 
@@ -57,9 +58,16 @@ def route_opening(model, setup):
 
 
 def export(policy, rows, output, opening=None):
-    model = trace(policy, rows[0])
+    example = rows[0]
+    if policy.ranker is not None:
+        example = next((r for r in rows if r["observation"]["round"]), None)
+        if not opening or not example:
+            raise ValueError("a tactical policy requires --opening and a battle verification menu")
+    model = trace(policy, example)
     meta = dict(format=FORMAT, ruleset_fingerprint=policy.fingerprint,
                 opponent_view=policy.opponent_view, digest=policy.digest)
+    if policy.ranker is not None:
+        meta["tactical_labels"] = json.dumps(list(policy.ranker.labels), separators=(",", ":"))
     predictor = policy
     if opening:
         predictor = StagedPolicy(opening, policy)

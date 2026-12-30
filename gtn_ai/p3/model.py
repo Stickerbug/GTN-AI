@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from array import array
 
 import torch
@@ -10,9 +11,11 @@ from torch import nn
 from .features import EMBEDDINGS, FORMAT, VOCAB, menu_features, rules
 
 
-def encode(rows):
+def encode(rows, *, group_actions=False):
     """CSR-like packing. Each menu is one state bag followed by its legal action bags."""
     ids, weights, offsets, menus = array("i"), array("f"), [0], [0]
+
+    groups = []
 
     def bag(features):
         for key, weight in features:
@@ -21,15 +24,21 @@ def encode(rows):
         offsets.append(len(ids))
 
     for row in rows:
-        for features in menu_features(row):
+        keys = [] if group_actions else None
+        if group_actions:
+            groups.append(keys)
+        for features in menu_features(row, keys):
             bag(features)
         menus.append(len(offsets) - 1)
-    return {
+    data = {
         "ids": torch.frombuffer(ids, dtype=torch.int32),
         "weights": torch.frombuffer(weights, dtype=torch.float32),
         "offsets": torch.tensor(offsets, dtype=torch.int32),
         "menus": torch.tensor(menus, dtype=torch.int32),
     }
+    if group_actions:
+        data["groups"] = groups
+    return data
 
 
 def _ranges(offsets, index):
@@ -99,21 +108,32 @@ def device_for(name):
     return device
 
 
-def digest_of(state):
+def digest_of(state, tactics=None):
     digest = hashlib.sha256()
     for name, tensor in sorted(state.items()):
         digest.update(name.encode())
         digest.update(tensor.detach().cpu().contiguous().numpy().data)
+    if tactics is not None:
+        spec = dict(tactics)
+        weights = spec.pop("coefficients")
+        digest.update(b"battle-comparison-v1")
+        digest.update(json.dumps(spec, sort_keys=True, allow_nan=False).encode())
+        digest.update(weights.detach().cpu().contiguous().numpy().data)
     return digest.hexdigest()
 
 
 class Policy:
-    def __init__(self, net, fingerprint, digest, device, opponent_view):
+    def __init__(self, net, fingerprint, digest, device, opponent_view, tactics=None):
         self.net = net.eval()
         self.fingerprint = fingerprint
         self.digest = digest
         self.opponent_view = opponent_view
         self.device = device
+        self.tactics = tactics
+        self.ranker = None
+        if tactics is not None:
+            from .rank import Ranker
+            self.ranker = Ranker(tactics).eval()
 
     @torch.inference_mode()
     def predict(self, rows):
@@ -121,25 +141,33 @@ class Policy:
             return []
         if any(rules(row) != self.fingerprint for row in rows):
             raise ValueError("policy was trained on a different ruleset")
-        logits, values = self.net(*batch(encode(rows), self.device))
+        data = encode(rows, group_actions=self.ranker is not None)
+        logits, values = self.net(*batch(data, self.device))
+        if self.ranker is not None:
+            logits = self.ranker.revise(rows, logits.cpu(), data["groups"])
         return [(scores[:len(row["legal_actions"])], value)
                 for row, scores, value in zip(rows, logits.tolist(), values.tolist())]
 
 
-def load_policy(path, device="cpu"):
+def load_policy(path, device="cpu", *, trainable=False):
     target = device_for(device)
     saved = torch.load(path, map_location="cpu", weights_only=True)
-    if saved["format"] != FORMAT or saved["digest"] != digest_of(saved["weights"]):
+    spec = saved.get("tactics")
+    if spec and trainable:
+        raise ValueError("use the original neural checkpoint to fit a new battle comparison")
+    if saved["format"] != FORMAT or saved["digest"] != digest_of(saved["weights"], spec):
         raise ValueError("incompatible or invalid P3 checkpoint")
     net = Network(saved["weights"]["emb.weight"].shape[0])
     net.load_state_dict(saved["weights"])
     return Policy(net.to(target), saved["fingerprint"], saved["digest"], target,
-                  saved.get("opponent_view", "public"))
+                  saved.get("opponent_view", "public"), spec)
 
 
 class StagedPolicy:
     """Batched equivalent of the deployed ONNX If, including its model identity."""
     def __init__(self, opening, battle):
+        if opening.ranker is not None:
+            raise ValueError("the tactical comparison is a battle specialist")
         if opening.fingerprint != battle.fingerprint or opening.opponent_view != battle.opponent_view:
             raise ValueError("opening and battle models must have the same rules and view")
         self.fingerprint = battle.fingerprint

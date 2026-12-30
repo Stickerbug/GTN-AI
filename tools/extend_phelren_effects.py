@@ -18,7 +18,7 @@ from gtn_ai.p3.train import save_epoch
 def expand(policy, fingerprint):
     state = policy.net.state_dict()
     table = state["emb.weight"]
-    if policy.opponent_view != "full" or table.shape[0] != VOCAB:
+    if policy.tactics is not None or policy.opponent_view != "full" or table.shape[0] != VOCAB:
         raise ValueError("expected a full-view predecessor without the separate effects table")
     state["emb.weight"] = torch.nn.functional.pad(table, (0, 0, 0, EFFECT_BUCKETS))
     net = Network()
@@ -101,7 +101,7 @@ def main():
                 p.error("matching a refactor requires a full-view model and at least 64 games")
 
             def unchanged(policy):
-                return Policy(policy.net, fp, policy.digest, "cpu", policy.opponent_view)
+                return Policy(policy.net, fp, policy.digest, "cpu", policy.opponent_view, policy.tactics)
 
             new = StagedPolicy(unchanged(old.opening), unchanged(old.battle))
         else:
@@ -124,7 +124,7 @@ def main():
             format=FORMAT, weights=policy.net.state_dict(), epoch=1, opponent_view="full",
             fingerprint=fp, digest=policy.digest, parent=getattr(old, part).digest,
             objective="same-projection" if args.same_projection else "zero-extend-effects",
-            previous_fingerprint=prior))
+            previous_fingerprint=prior, tactics=policy.tactics))
     (args.out / "proof.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
 

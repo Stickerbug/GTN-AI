@@ -49,7 +49,7 @@ def main():
     paired = all(inputs)
     if any(inputs) and (not paired or args.init):
         parser.error("paired training requires --opening, --battle, --engine, --vanilla and --public-key only")
-    policy = load_policy(args.init) if args.init else None
+    policy = load_policy(args.init, trainable=True) if args.init else None
     if not paired and info["source"] != (policy.digest if policy else "baseline"):
         parser.error("cache and sampling policy mismatch")
     if policy and (policy.fingerprint != info["fingerprint"]
@@ -65,7 +65,7 @@ def main():
         files["init.pt"] = args.init
     if paired:
         files.update(paired_files(args, info))
-        for name in ("arena", "trials", "improve", "positions", "value", "decks"):
+        for name in ("arena", "trials", "improve", "positions", "value", "decks", "tactics", "rank"):
             files[f"p3/{name}.py"] = Path(__file__).with_name(f"{name}.py")
     if not all(path.is_file() for path in files.values()):
         parser.error("missing files")

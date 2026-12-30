@@ -182,6 +182,21 @@ python -m gtn_ai.p3.improve runs/paired.jsonl.gz --positions runs/paired.positio
 
 训练前会校验每个改选点的起始局面和双方分数。每份对照文件都要提供配套的 `.positions.gz`。默认按 65% 局面估计和 35% 真实终局成绩计算两条路线的差，训练学生在原始菜单上调整这两个动作的相对偏好。不传 `--positions` 和 `--position-weight` 就只用终局成绩。采样时不能同时使用 `--followup-margin`。估值网络只在离线训练期间运行，导出的策略不读取后续局面，也不会增加在线推理次数。
 
+### 在接近的候选动作中比较攻防得失
+
+也可以保留原战斗网络，只为分数接近的选择拟合一个小型回归模型。下例沿用上节收集的实际对局。传入多份对局时，按相同顺序列出每份配套的局面文件，避免重复种子。
+
+```bash
+python -m gtn_ai.p3.rank runs/paired.jsonl.gz --positions runs/paired.positions.gz \
+  --init runs/battle.pt --output runs/ranked.pt --position-weight .65 --ridge 120
+python -m gtn_ai.p3.export runs/ranked.pt --opening runs/draft.pt \
+  --verify runs/smoke.jsonl.gz --output runs/ranked.onnx
+```
+
+默认只考虑与首选分差不超过 3.2 的最强不同动作。同一张牌在不同槽位、特征完全相同时算一个选项。模型根据当下的资源、预计伤害、可支付的反制、剩余手牌和双方当前状态估计换招收益。估计得分增量超过 0.01 才调整。伤害等特征只用于估值，合法性和最终结算始终由游戏引擎负责。比较结果只决定排序，调整后的最高分不能解释为胜率。
+
+这个模型使用完整视野。训练时带上原始战斗网络作为 `--init`，之后用 `runs/draft.pt|runs/ranked.pt` 进行换座复测。再次拟合时仍从原始网络开始，把新的对照加入训练集。已带比较器的权重不能直接拿去微调基础网络。导出的单个 ONNX 包含两个阶段及比较参数，推理端需要使用支持这些输入的新版代码，仍无需安装 PyTorch。
+
 ### 验证两步配合
 
 给 `trials` 或 `iterate` 的战斗采样增加 `--followup-margin 4`，对原打法和新打法各自再试一次同回合的后续选择。两条路线都按同一分差上限选择不同的备选动作。如果没有合适的下一步就沿用原结果。对手始终由原策略控制。每个种子至多四条路线，已执行的共同前缀只需要计算一次。恢复后核对局面、可选动作和原始选择，任何一处不符就丢弃整批。

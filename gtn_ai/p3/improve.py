@@ -322,7 +322,7 @@ def main(argv=None):
     args.batch_size, args.device = 128, device_for(args.device)
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
-    policy = load_policy(args.init)
+    policy = load_policy(args.init, trainable=True)
     info = json.loads((args.cache / "manifest.json").read_text())
     if (info["fingerprint"] != policy.fingerprint or info.get("opponent_view") != "full"
             or policy.opponent_view != "full"):

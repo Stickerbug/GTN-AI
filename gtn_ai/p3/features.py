@@ -147,14 +147,20 @@ def state_features(obs):
         yield token(f"{actor}.{step['kind']}", card), 1 / (1 + i * 0.2)
 
 
-def menu_features(row):
+def menu_features(row, groups=None):
     """One cache per menu. The same card occurs in many possible exchanges."""
     obs, actions = row["observation"], row["legal_actions"]
     yield state_features(obs)
     memo = {} if (len(actions) > 3 and actions[0]["kind"] in
                   ("mulligan_submit", "submit_event_sub_choice", "select_choice")) else None
+    unique = {} if groups is not None and obs["round"] else None
     for action in actions:
-        yield action_features(obs, action, memo)
+        features = action_features(obs, action, memo)
+        if unique is not None:
+            # Reuse the unpooled action bag for equivalence across card slots.
+            features = tuple(features)
+            groups.append(unique.setdefault(tuple(sorted(features)), len(unique)))
+        yield features
 
 
 def action_features(obs, action, memo=None):
@@ -217,3 +223,7 @@ def action_features(obs, action, memo=None):
             yield token("draft.copies"), copies
         elif kind == "submit_event_sub_choice" and me["sub_choice"]["mode"] == "order":
             yield token(f"order.{i}", card["def_id"]), 1
+
+
+def move_key(row, index):
+    return tuple(sorted(action_features(row["observation"], row["legal_actions"][index])))

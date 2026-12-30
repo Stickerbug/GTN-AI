@@ -256,7 +256,7 @@ def main():
     args.device = device_for(args.device)
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
-    init = load_policy(args.init, args.device) if args.init else None
+    init = load_policy(args.init, args.device, trainable=True) if args.init else None
     source = init.digest if ppo else "baseline"
     if args.inputs:
         info = prepare(args.inputs, args.cache, source)

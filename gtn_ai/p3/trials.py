@@ -13,7 +13,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from .arena import Episode, run
-from .features import SCORE_TOLERANCE, action_features, greedy_index, opponent_view
+from .features import SCORE_TOLERANCE, greedy_index, move_key, opponent_view
 from .positions import lineup, snapshot
 
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
@@ -28,10 +28,6 @@ def stage(row):
     kind = row["legal_actions"][0]["kind"]
     return {"select_opening_event": "opening", "draft_pick": "draft",
             "mulligan_submit": "mulligan"}.get(kind, "edit")
-
-
-def move_key(row, index):
-    return sorted(action_features(row["observation"], row["legal_actions"][index]))
 
 
 def challenger(row, logits, chosen, margin):
