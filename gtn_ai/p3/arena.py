@@ -18,10 +18,15 @@ from pathlib import Path
 
 from .features import greedy_index
 
+try:
+    from orjson import loads as decode_batch
+except ImportError:
+    decode_batch = json.loads
+
 
 @contextmanager
 def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
-           *, require_full=False):
+           *, require_full=False, checkpoint=False):
     # Do not pass database paths, service configuration, or signing secrets.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
     env.update(GTN_INSTANCE="dev", TOKIO_WORKER_THREADS="1")
@@ -40,6 +45,8 @@ def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Pa
                 raise ValueError("unknown arena protocol")
             if require_full and not info.get("full_view"):
                 raise ValueError("this engine lacks the Phelren opponent view")
+            if checkpoint and not info.get("checkpoint"):
+                raise ValueError("paired trials need an updated lab engine with checkpoints")
             yield proc, info["loadout"]["ruleset_fingerprint"]
         finally:
             proc.stdin.close()
@@ -65,6 +72,9 @@ class Episode:
 
     def start(self, view):
         return {"seed": self.seed, "full_view": {"none": 0, "a": 1 << self.swapped, "both": 3}[view]}
+
+    def resume(self):
+        return False
 
     def record(self, row, policy, index, logp, value, keep, logits=None):
         actor = self.side(row)
@@ -154,7 +164,8 @@ def run(args, *, jobs=None):
         workers = []
         for _ in range(min(args.workers, size)):
             proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key,
-                                                  require_full=view != "none"))
+                                                  require_full=view != "none",
+                                                  checkpoint=getattr(args, "checkpoint", False)))
             if workers and fp != fingerprint:
                 raise ValueError("inconsistent game versions")
             fingerprint = fp
@@ -212,7 +223,7 @@ def run(args, *, jobs=None):
                 line = proc.stdout.readline()
                 if not line:
                     raise RuntimeError(f"arena worker {w} stopped")
-                batch[w::len(workers)] = json.loads(line)
+                batch[w::len(workers)] = decode_batch(line)
             commands = [None] * size
             predict = defaultdict(list)
             for i, row in enumerate(batch):
@@ -226,6 +237,10 @@ def run(args, *, jobs=None):
                         scores[ep.seed].append(ep.finish(row["winner"], stream))
                         for (side, action), count in ep.actions.items():
                             counts[side][action] += count
+                        if ep.resume():
+                            ep.actions.clear()
+                            commands[i] = {"resume": True}
+                            continue
                     episodes[i] = next(jobs, None)
                     if episodes[i]:
                         commands[i] = episodes[i].start(view)
@@ -258,6 +273,8 @@ def run(args, *, jobs=None):
                     commands[i] = ep.record(row, identities[side], index, logp, value, record[side], logits)
     result = report(scores, counts, identities, fingerprint, decisions, time.monotonic() - start, errors)
     result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
+    if getattr(args, "by_seed", False) and not errors:
+        result["scores"] = [sum(scores[i]) / 2 for i in range(args.seed, args.seed + n)]
     return result
 
 
@@ -283,7 +300,10 @@ def main():
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--output", type=Path, help="new .jsonl.gz, omit to evaluate only")
+    parser.add_argument("--by-seed", action="store_true", help="include paired mean scores in seed order")
     args = parser.parse_args()
+    if args.by_seed and args.games is not None:
+        parser.error("--by-seed requires swapped pairs")
     n = args.games if args.games is not None else args.pairs
     if not (0 <= args.seed and 1 <= n and args.seed + n <= 2**64
             and 1 <= args.batch <= 256 and 1 <= args.workers <= 64):

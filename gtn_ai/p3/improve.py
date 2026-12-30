@@ -21,21 +21,42 @@ class NoImprovement(ValueError):
     """The matched decisions give no reason to fit another model."""
 
 
-def read_trials(paths, policy, previous=()):
+def read_trials(paths, policy, previous=(), *, one_step=False):
     seen = {r["seed"] for r in previous}
     focus = previous[0]["stage"] if previous else None
+
+    def check(row):
+        if (stage(row) != focus or row["stage"] != focus
+                or rules(row) != policy.fingerprint or opponent_view(row["observation"]) != "full"
+                or row["original"] == row["other"]
+                or any(not 0 <= row[k] < len(row["legal_actions"]) for k in ("original", "other"))
+                or not {row["control"], row["treatment"]} <= {0, 0.5, 1}):
+            raise ValueError("incompatible trial or mixed stages")
+
     for path in paths:
         with gzip.open(path, "rt", encoding="utf-8") as stream:
             for row in map(json.loads, stream):
                 focus = focus or row["stage"]
-                if (row["seed"] in seen or stage(row) != focus or row["stage"] != focus
-                        or rules(row) != policy.fingerprint or opponent_view(row["observation"]) != "full"
-                        or row["original"] == row["other"]
-                        or any(not 0 <= row[key] < len(row["legal_actions"]) for key in ("original", "other"))
-                        or not {row["control"], row["treatment"]} <= {0, 0.5, 1}):
-                    raise ValueError("duplicate seed, incompatible trial or mixed stages")
+                if row["seed"] in seen:
+                    raise ValueError("duplicate trial seed")
                 seen.add(row["seed"])
+                check(row)
+                # Treat the entire tree as one seed. Both initial moves can
+                # benefit from an improved follow-up, even the original move.
+                children = row.pop("followups", {})
+                if not one_step:
+                    for arm, branch in children.items():
+                        check(branch)
+                        if (focus != "battle" or arm not in ("control", "treatment")
+                                or branch["control"] != row[arm]
+                                or any(branch[k] != row[k] for k in ("seed", "seat", "policy"))
+                                or any(branch["observation"][k] != row["observation"][k]
+                                       for k in ("round", "current_player"))):
+                            raise ValueError("unrelated follow-up decision")
+                        row[arm] = max(row[arm], branch["treatment"])
                 yield row
+                if not one_step:
+                    yield from children.values()
 
 
 def fit(rows, ridge, extra):
@@ -131,6 +152,7 @@ def main(argv=None):
     p.add_argument("--lr", type=float, default=.001)
     p.add_argument("--ridge", type=float, default=12)
     p.add_argument("--caution", type=float, default=1.)
+    p.add_argument("--one-step", action="store_true", help="ignore all follow-ups for a matched ablation")
     p.add_argument("--context", action="store_true", help="condition action effects on the current position")
     args = p.parse_args(argv)
     if args.output.exists() or min(args.epochs, args.lr, args.ridge) <= 0 or args.caution < 0:
@@ -143,17 +165,18 @@ def main(argv=None):
     if (info["fingerprint"] != policy.fingerprint or info.get("opponent_view") != "full"
             or policy.opponent_view != "full"):
         p.error("expected a full-view policy and matching rehearsal data")
-    rows = list(read_trials(args.trials, policy))
+    rows = list(read_trials(args.trials, policy, one_step=args.one_step))
     current = len(rows)
     if not current:
         raise NoImprovement("no matched decisions")
     if args.evidence:
-        rows.extend(read_trials(args.evidence, policy, rows))
+        rows.extend(read_trials(args.evidence, policy, rows, one_step=args.one_step))
     data = encode(rows)
     labels, changed = targets(rows, data, policy.net, args, current)
     summary = dict(stage=stage(rows[0]), trials=current, revised=changed, context=args.context,
                    seed=args.seed, ridge=args.ridge, caution=args.caution, epochs=args.epochs, lr=args.lr,
                    outcome_changes=sum(r["control"] != r["treatment"] for r in rows[:current]))
+    summary["roots"] = len({r["seed"] for r in rows[:current]})
     if args.evidence:
         summary["historical"] = len(rows) - current
     print(json.dumps(summary), flush=True)

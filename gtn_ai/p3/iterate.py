@@ -42,6 +42,7 @@ def paired_candidate(args, best, prior, stage, start, path):
         output = path / f"trial-{i}.jsonl.gz"
         cfg = argparse.Namespace(game=args.game, engine=args.engine, vanilla=args.vanilla,
                                  public_key=args.public_key, output=output, stage=stage, trials=size, close_margin=gap,
+                                 followup_margin=args.followup_margin if stage == "battle" else None,
                                  seed=start, policy_a=policy, policy_b=str(rival))
         report = collect(cfg)
         (path / f"trial-{i}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -85,6 +86,7 @@ def main():
     p.add_argument("--cache", type=Path, help="full-view rehearsal cache for --stages")
     p.add_argument("--trials", type=int, default=4096, help="trial pairs per stage")
     p.add_argument("--close-margin", type=float, help="compare close battle decisions within this logit gap")
+    p.add_argument("--followup-margin", type=float, help="branch once more on the next choice in the same turn")
     p.add_argument("--random-trials", type=int, default=0, help="reserve part of --trials for unrestricted battle exploration")
     p.add_argument("--retest-pairs", type=int, help="fresh pairs to confirm a promotion (500 for --stages)")
     p.add_argument("--pairs", type=int, default=100, help="per evaluation; below 100 disables promotion")
@@ -93,8 +95,9 @@ def main():
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--seed", type=int, required=True, help="first fresh seed, outside all earlier runs")
     a = p.parse_args()
-    if a.close_margin is not None and ("battle" not in (a.stages or ()) or not 0 < a.close_margin < math.inf):
-        p.error("--close-margin requires a battle stage and a positive finite number")
+    for gap in (a.close_margin, a.followup_margin):
+        if gap is not None and ("battle" not in (a.stages or ()) or not 0 < gap < math.inf):
+            p.error("decision margins require a battle stage and a positive finite number")
     if a.random_trials and (a.close_margin is None or not 0 < a.random_trials <= a.trials - 4):
         p.error("--random-trials requires --close-margin and at least four focused trials")
     best = a.init.resolve(strict=True)
