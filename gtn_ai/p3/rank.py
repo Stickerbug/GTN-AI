@@ -178,6 +178,10 @@ def examples(paths, policy, positions, *, refine=False, budget=None):
                 raise ValueError("expected paired battle choices")
             row = {k: r[k] for k in ("stage", "seed", "control", "treatment")}
             row["source"] = i
+            if "rival_control" in r or "rival_treatment" in r:
+                if any(r.get(k) not in (0, .5, 1) for k in ("rival_control", "rival_treatment")):
+                    raise ValueError("invalid opponent continuation")
+                row["rival_gain"] = r["rival_treatment"] - r["rival_control"]
             if positions:
                 row["snapshot"] = snapshot(r["observation"])
             rows.append(row)
@@ -202,7 +206,10 @@ def examples(paths, policy, positions, *, refine=False, budget=None):
     return rows, list(ids), torch.cat((x, (hot[:, 1] - hot[:, 0]).float(), cross), 1)
 
 
-def fit(rows, matrix, paths, weight, ridge, device, *, prior=None, strength=None, cache=None):
+def fit(rows, matrix, paths, weight, ridge, device, *, prior=None, strength=None, cache=None,
+        continuation_weight=0.):
+    if continuation_weight and any("rival_gain" not in row for row in rows):
+        raise ValueError("every decision needs a paired opponent continuation")
     if paths:
         from .value import gains
         if prior is None:
@@ -214,6 +221,11 @@ def fit(rows, matrix, paths, weight, ridge, device, *, prior=None, strength=None
                                for i, group in groupby(rows, key=lambda r: r["source"])])
     else:
         score = torch.tensor([r["treatment"] - r["control"] for r in rows])
+    if continuation_weight:
+        # Both differences belong to the same menu. Switching opponents
+        # does not create another independent observation.
+        rival = torch.tensor([r["rival_gain"] for r in rows], dtype=score.dtype, device=score.device)
+        score = torch.lerp(score, rival, continuation_weight)
     if prior is not None:
         score = score[torch.tensor([r.get("used", False) for r in rows])]
         # Existing label IDs are a prefix. New kinds start with zero bias.
@@ -240,6 +252,8 @@ def main(argv=None):
     p.add_argument("--device", default="cpu")
     p.add_argument("--position-weight", type=float, default=.65)
     p.add_argument("--ridge", type=float, default=120.)
+    p.add_argument("--continuation-weight", type=float, default=0.,
+                   help="weight of the paired score gain against the second opponent")
     p.add_argument("--prior-weight", type=float,
                    help="refit active choices around this fraction of an existing tactical comparison")
     p.add_argument("--budget", choices=("shared", "thorn"),
@@ -249,6 +263,8 @@ def main(argv=None):
     p.add_argument("--wide-margin", type=float, help="consider other actions within this logit gap")
     p.add_argument("--gap-penalty", type=float, help="required extra gain per logit of distance")
     a = p.parse_args(argv)
+    if not 0 <= a.continuation_weight <= 1:
+        p.error("--continuation-weight must be in [0,1]")
     if a.forecast_cache and not a.positions:
         p.error("--forecast-cache requires --positions")
     if a.output.exists() or not 0 < a.ridge < math.inf or not 0 < a.position_weight <= 1:
@@ -272,7 +288,8 @@ def main(argv=None):
     budget = a.budget or getattr(policy.ranker, "budget", None)
     rows, labels, x = examples(a.trials, policy, a.positions, refine=refine, budget=budget)
     coefficients = fit(rows, x, a.positions, a.position_weight, a.ridge, device_for(a.device),
-                       prior=policy.ranker, strength=a.prior_weight, cache=a.forecast_cache)
+                       prior=policy.ranker, strength=a.prior_weight, cache=a.forecast_cache,
+                       continuation_weight=a.continuation_weight)
     spec = dict(labels=labels, coefficients=coefficients, margin=a.margin, threshold=a.threshold)
     if budget:
         spec["budget"] = budget
@@ -286,6 +303,8 @@ def main(argv=None):
                    ridge=a.ridge, position_weight=a.position_weight if a.positions else 0, device=a.device)
     if budget:
         summary["budget"] = budget
+    if a.continuation_weight:
+        summary["continuation_weight"] = a.continuation_weight
     if refine:
         summary.update(prior_weight=a.prior_weight, active_pairs=len(x))
     a.output.parent.mkdir(parents=True, exist_ok=True)

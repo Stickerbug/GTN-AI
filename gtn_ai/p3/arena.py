@@ -153,9 +153,11 @@ def report(scores, actions, engines, fingerprint, decisions, elapsed, errors):
     return result
 
 
-def run(args, *, jobs=None):
+def run(args, *, jobs=None, continuation=None):
     start = time.monotonic()
     n = args.games or args.pairs
+    if continuation and (jobs is None or args.output or args.sample_a or args.sample_b or args.view != "a"):
+        raise ValueError("opponent continuations require greedy single-view trials")
     align = getattr(args, "align_draft", False)
     stage = getattr(args, "stage", None)
     if align and (jobs is None or stage not in ("opening", "draft") or args.view != "a"):
@@ -215,6 +217,15 @@ def run(args, *, jobs=None):
     errors = []
     names = [args.policy_a, args.policy_b]
     samples = [args.sample_a, args.sample_b]
+    if continuation:
+        names.append(continuation)
+        samples.append(False)
+
+    def controller(ep, side):
+        # A different public-view policy can finish a saved line for B.
+        # No seat, visibility mask, history or game state changes.
+        return 2 if continuation and side == 1 and ep.alternate else side
+
     shared_opening = getattr(args, "shared_opening", False)
     if shared_opening and (any(samples) or args.games or args.output):
         raise ValueError("shared opening is only for greedy paired evaluation")
@@ -308,7 +319,8 @@ def run(args, *, jobs=None):
                     continue
                 decisions += 1
                 side = ep.side(row)
-                name = names[side]
+                actor = controller(ep, side)
+                name = names[actor]
                 default = row.pop("baseline")
                 if shared_opening and row["observation"]["round"] == 0:
                     commands[i] = ep.record(row, "baseline", default, 0., 0., False)
@@ -322,7 +334,7 @@ def run(args, *, jobs=None):
                             pick = legacy[name.split(":", 1)[1]].pick(row)
                     elif name == "random-draft" or name.startswith("v24-random:"):
                         pick, logp = random_opening(row, ep.rng[side], default)
-                    commands[i] = ep.record(row, identities[side], pick, logp, 0., record[side])
+                    commands[i] = ep.record(row, identities[actor], pick, logp, 0., record[side])
             for name, slots in predict.items():
                 predictions = models[name].predict([batch[i] for i in slots])
                 for i, (logits, value) in zip(slots, predictions, strict=True):
@@ -330,9 +342,12 @@ def run(args, *, jobs=None):
                     side = ep.side(row)
                     if len(logits) != len(row["legal_actions"]) or not math.isfinite(value):
                         raise ValueError("invalid model output")
-                    index, logp = choose(logits, ep.rng[side], samples[side])
-                    commands[i] = ep.record(row, identities[side], index, logp, value, record[side], logits)
-    result = report(scores, counts, identities, fingerprint, decisions, time.monotonic() - start, errors)
+                    actor = controller(ep, side)
+                    index, logp = choose(logits, ep.rng[side], samples[actor])
+                    commands[i] = ep.record(row, identities[actor], index, logp, value, record[side], logits)
+    result = report(scores, counts, identities[:2], fingerprint, decisions, time.monotonic() - start, errors)
+    if continuation:
+        result["continuation"] = identities[2]
     result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
     if opening is not None:
         result["opening_view"] = opening

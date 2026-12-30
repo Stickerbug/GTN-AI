@@ -275,6 +275,24 @@ python -m gtn_ai.p3.rank runs/self.jsonl.gz runs/rival.jsonl.gz \
 
 未指定时沿用起点模型的算法，旧权重仍按逐张可支付计算。改变算法后需重新评估。导出的 ONNX 在 `tactical_budget` 中保存该选项，部署时使用支持这个字段的推理端。
 
+### 同一决策换对手续打
+
+想检验改选是否只对某一类对手有用，可在单步战斗试验中加 `--continuation-b`。原对手先打到目标局面。模拟器从该局面恢复，分别让原对手和另一名陪练接手余下的战斗。两者都只用公开视野，各自对照 A 的原选与改选。手牌、牌堆、随机状态、座位和 A 的后续策略在分叉时一致。每个决策比普通试验多两次续打。
+
+```bash
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --sites 4 --close-margin 4 \
+  --policy-a 'runs/draft.pt|runs/ranked.pt' --policy-b 'runs/draft.pt|runs/ranked.pt' \
+  --continuation-b 'runs/previous-opening.pt|runs/previous-battle.pt' \
+  --seed 8180001 --trials 1024 --record-positions --output runs/switch.jsonl.gz
+python -m gtn_ai.p3.rank runs/switch.jsonl.gz --positions runs/switch.positions.gz \
+  --init runs/ranked.pt --prior-weight .65 --continuation-weight .4 \
+  --ridge 480 --output runs/compared.pt
+```
+
+汇总中的 `original_only`、`rival_only` 表示只有一位对手接手时结局改变。`same_direction` 和 `opposite` 分别统计两位对手接手后改选效果同向和反向的次数。其余决策在两边都不改变结局。同局内的多次选择有关联，宜按原局分组估算误差。
+
+`rank` 默认沿用原对手的结果。上例把原对手的估计和第二位对手的终局得分差按 60% 和 40% 混合，每个决策只算一次。启用混合时，所有输入都要有两种续打结果。辅助局面轨迹只记录原对手的分支，便于与原训练直接对比。此试验不能与 `--followup-margin` 同用。换对手续打用于分析局部决策，完整策略仍要分别进行独立对局复测。
+
 ### 反制还是留牌
 
 ```bash

@@ -57,12 +57,13 @@ class Trial(Episode):
     """A pair uses the same seed, same seats and same policies, unlike a match evaluation."""
 
     def __init__(self, seed, phase, emit, margin=None, followup=None, sites=1, contrast=None, rate=1.,
-                 positions=None, proposer=None):
+                 positions=None, proposer=None, continuation=False):
         super().__init__(seed, seed % 2)
         self.phase, self.emit, self.margin = phase, emit, margin
         self.contrast, self.rate = contrast, rate
         self.positions = positions
         self.proposer = proposer
+        self.continuation, self.alternate = continuation, False
         self.timeline, self.starts = [], []
         self.probe = random.Random(f"intervention/{phase}/{seed}")
         self.skip = self.draft_points = None
@@ -160,7 +161,7 @@ class Trial(Episode):
             self.verify(self.sample, row, policy, index)
             self.restoring = False
             self.next_choice = self.followup is not None
-            index = self.sample["original" if self.arm == "control" else "other"]
+            index = self.sample["original" if self.arm in ("control", "rival_control") else "other"]
         elif self.side(row) == 0:
             if self.next_choice:
                 self.next_choice = False
@@ -174,7 +175,7 @@ class Trial(Episode):
                                              original=index, other=alt))
                     self.next_choice = self.followup is not None
                     save = True
-        if self.positions is not None and self.side(row) == 0:
+        if self.positions is not None and not self.alternate and self.side(row) == 0:
             if self.phase == "draft":
                 if stage(row) == "mulligan":
                     self.timeline.append(lineup(row["observation"]))
@@ -187,7 +188,7 @@ class Trial(Episode):
 
     def finish(self, winner, stream):
         score = super().finish(winner, stream)
-        if self.positions is not None:
+        if self.positions is not None and not self.alternate:
             if self.phase == "draft":
                 if len(self.timeline) != 1:
                     raise ValueError("expected one opening hand per draft continuation")
@@ -204,6 +205,10 @@ class Trial(Episode):
             # never collect extra roots on a counterfactual continuation.
             for i, row in reversed(list(enumerate(self.samples))):
                 row["control"] = score
+                if self.continuation:
+                    # The original win is not a valid control after changing B.
+                    # Replay BOTH actions from exactly this checkpoint.
+                    self.replays.extend(((i, "rival_treatment"), (i, "rival_control")))
                 self.replays.append((i, "treatment"))
                 branch = row.get("followups", {}).get("control")
                 if branch is not None:
@@ -222,6 +227,7 @@ class Trial(Episode):
                 branch["treatment"] = score
         if self.replays:
             self.point, self.arm = self.replays.pop()
+            self.alternate = self.arm.startswith("rival_")
             self.restoring = True
         else:
             self.emit(self.samples)
@@ -281,11 +287,12 @@ def collect(args):
         # only if every process finished with the requested policies and rules.
         with archive.open("xb") as out:
             for part, report in zip(partitions, reports, strict=True):
-                if (any(report.get(k) != merged.get(k) for k in ("policies", "fingerprint", "proposer"))
+                if (any(report.get(k) != merged.get(k) for k in ("policies", "fingerprint", "proposer", "continuation"))
                         or report["seed"] != part.seed or report["next_seed"] != part.seed + part.trials):
                     raise ValueError("inconsistent trial shards")
                 for k in ("sampled_games", "compared", "changed_result", "followups",
-                          "changed_followup", "games", "decisions"):
+                          "changed_followup", "games", "decisions", "original_only", "rival_only",
+                          "same_direction", "opposite"):
                     if k in report:
                         counts[k] += report[k]
                 with part.output.open("rb") as source:
@@ -323,6 +330,9 @@ def _collect(args):
         proposer = load_policy(args.proposer)
         if proposer.opponent_view != "full":
             raise ValueError("a proposed move requires a full-view policy")
+    continuation = getattr(args, "continuation_b", None)
+    if continuation is not None and (not continuation or args.stage != "battle" or followup is not None):
+        raise ValueError("continuation comparisons require one-step battle trials")
     recorded = getattr(args, "record_positions", False)
     if recorded and (args.stage not in ("battle", "draft") or followup is not None):
         raise ValueError("position targets require draft or battle trials without follow-ups")
@@ -335,6 +345,13 @@ def _collect(args):
         for row in rows:
             counts["compared"] += 1
             counts["changed_result"] += int(row["treatment"] != row["control"])
+            if continuation:
+                diff = row["treatment"] - row["control"]
+                other = row["rival_treatment"] - row["rival_control"]
+                counts["original_only"] += int(diff != 0 and other == 0)
+                counts["rival_only"] += int(diff == 0 and other != 0)
+                counts["same_direction"] += int(diff * other > 0)
+                counts["opposite"] += int(diff * other < 0)
             for child in row.get("followups", {}).values():
                 counts["followups"] += 1
                 counts["changed_followup"] += int(child["treatment"] != child["control"])
@@ -351,10 +368,14 @@ def _collect(args):
         trace = (gzip.open(positions_path(archive), "xt", encoding="utf-8", compresslevel=1)
                  if recorded else nullcontext())
         with gzip.open(archive, "xt", encoding="utf-8", compresslevel=2) as out, trace as positions:
-            jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate, positions, proposer)
+            jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate, positions,
+                          proposer, bool(continuation))
                     for seed in range(args.seed, args.seed + args.trials))
-            report = run(cfg, jobs=jobs)
-        if report["errors"] or report["games"] != args.trials + counts["compared"] + counts["followups"]:
+            report = run(cfg, jobs=jobs, continuation=continuation)
+        if continuation:
+            counts["continuation"] = report["continuation"]
+        expected = args.trials + counts["compared"] * (3 if continuation else 1) + counts["followups"]
+        if report["errors"] or report["games"] != expected:
             raise RuntimeError(f"discard incomplete trials: {report['errors'][:3]}")
         publish(archive, args)
     if recorded:
@@ -389,6 +410,7 @@ def main():
                      help="save final deals or battle continuations as .positions.gz")
     cli.add_argument("--align-draft", action="store_true",
                      help="pair random draws by seat and offer in opening or draft trials")
+    cli.add_argument("--continuation-b", help="replay each battle decision both ways with a second public opponent")
     cli.add_argument("--proposer", type=Path,
                      help="compare decisions where another stage checkpoint prefers a different move")
     cli.add_argument("--output", required=True, type=Path)
