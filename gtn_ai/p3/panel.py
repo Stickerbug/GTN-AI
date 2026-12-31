@@ -10,6 +10,17 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
+def _policy(record, side):
+    """A search-enabled seat can play differently with identical network weights."""
+    mode = record.get("finish_search", "none")
+    if mode not in ("none", "a", "both") or (mode != "none" and record["full_view"] not in (mode, "both")):
+        raise ValueError("invalid finish search or incompatible view")
+    policy = record["policies"][side]
+    if mode == "both" or (mode == "a" and side == 0):
+        return "finish:" + policy
+    return policy
+
+
 def _series(record, *, lineups=False):
     n = record["pairs"]
     scores = record["scores"]
@@ -78,11 +89,11 @@ def compare(matches):
     for family, old, new in matches:
         if any(old[k] != new[k] for k in ("seed", "pairs", "fingerprint", "full_view")):
             raise ValueError("the policies must face the same deals, rules and visibility")
-        rival = old["policies"][1]
-        if rival != new["policies"][1] or (rival, old["full_view"]) in opponents:
+        rival = _policy(old, 1)
+        if rival != _policy(new, 1) or (rival, old["full_view"]) in opponents:
             raise ValueError("mismatched or repeated opponent")
         opponents.add((rival, old["full_view"]))
-        participants.add((old["fingerprint"], old["policies"][0], new["policies"][0]))
+        participants.add((old["fingerprint"], _policy(old, 0), _policy(new, 0)))
         if len(participants) != 1:
             raise ValueError("mixed challengers or rulesets")
         delta = [b - a for a, b in zip(_series(old), _series(new), strict=True)]
@@ -150,7 +161,7 @@ def _paired_scores(old, new, groups):
     if fixed and (len(groups) != old["pairs"] or not old.get("drafts_sha256")
                   or old["drafts_sha256"] != new.get("drafts_sha256")):
         raise ValueError("expected identical lineups and one group per seed")
-    if (old["policies"][1] != new["policies"][1]
+    if (_policy(old, 1) != _policy(new, 1)
             or old.get("opponent_drafts") != new.get("opponent_drafts")
             or any(old[k] != new[k] for k in ("seed", "pairs", "full_view", "fingerprint"))):
         raise ValueError("expected identical seeds, rules, visibility and opponent")
@@ -176,11 +187,11 @@ def crossover(batches):
         if (any(a[k] != c[k] for k in ("seed", "pairs", "full_view", "fingerprint"))
                 or a.get("drafts_sha256") != c.get("drafts_sha256")
                 or a.get("opponent_drafts") != c.get("opponent_drafts")
-                or a["policies"][0] != c["policies"][0] or b["policies"][0] != d["policies"][0]
-                or a["policies"][1] == c["policies"][1]):
+                or _policy(a, 0) != _policy(c, 0) or _policy(b, 0) != _policy(d, 0)
+                or _policy(a, 1) == _policy(c, 1)):
             raise ValueError("change only the opponent, keeping deals and both models fixed")
         runs.add((a["fingerprint"], a["full_view"], labels is None, bool(a.get("opponent_drafts")),
-                  a["policies"][0], b["policies"][0], a["policies"][1], c["policies"][1]))
+                  _policy(a, 0), _policy(b, 0), _policy(a, 1), _policy(c, 1)))
         seeds = range(a["seed"], a["next_seed"])
         if len(runs) != 1 or not seen.isdisjoint(seeds):
             raise ValueError("use consistent models, opponents, rules and visibility with disjoint seeds")

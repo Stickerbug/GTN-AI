@@ -137,10 +137,11 @@ def digest_of(state, tactics=None, draft=None):
 
 
 class Policy:
-    def __init__(self, net, fingerprint, digest, device, opponent_view, tactics=None, draft=None):
+    def __init__(self, net, fingerprint, digest, device, opponent_view, tactics=None, draft=None, *, parent=None):
         self.net = net.eval()
         self.fingerprint = fingerprint
         self.digest = digest
+        self.parent = parent
         self.opponent_view = opponent_view
         self.device = device
         self.draft = draft
@@ -184,7 +185,7 @@ def load_policy(path, device="cpu", *, trainable=False):
     net = Network(saved["weights"]["emb.weight"].shape[0])
     net.load_state_dict(saved["weights"])
     return Policy(net.to(target), saved["fingerprint"], saved["digest"], target,
-                  saved.get("opponent_view", "public"), spec, draft)
+                  saved.get("opponent_view", "public"), spec, draft, parent=saved.get("parent"))
 
 
 class StagedPolicy:

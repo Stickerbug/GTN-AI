@@ -98,6 +98,8 @@ def main():
     p.add_argument("--device", default="cpu", help="optimizer device (arena defaults to CPU)")
     p.add_argument("--arena-device", default="cpu")
     p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--finish-search", action="store_true",
+                   help="use bounded finishes for all full-view seats in greedy evaluations")
     p.add_argument("--batch", type=int, default=32)
     p.add_argument("--games", type=int, default=512, help="per iteration, half mirror, half vs anchor")
     p.add_argument("--stages", nargs="+", choices=STAGES, help="one paired intervention round per stage")
@@ -155,6 +157,8 @@ def main():
     import torch
     initial = torch.load(best, map_location="meta", weights_only=True)
     full = initial.get("opponent_view") == "full"
+    if a.finish_search and not full:
+        p.error("--finish-search needs a full-view model")
     a.engine = a.engine or a.game / "target/release/gtn-server"
     partner = a.fixed_opening or a.fixed_battle
     if partner:
@@ -216,16 +220,19 @@ def main():
         prior = rivals[0] if rivals else None
         panel = bool(a.retest_pairs and (rivals or a.field_opponent))
         result = dict(round=n, parent=str(best), next_seed=start + stride)
+        if a.finish_search:
+            result["finish_search"] = True
         if prior:
             result["prior"] = str(prior)
 
         def play(label, one, two, seed, games=None, mirror=False, *, pairs=a.pairs, equal=False):
+            view = ("both" if equal else "a") if full else "none"
             args = argparse.Namespace(
                 game=a.game, engine=a.engine,
                 vanilla=a.vanilla, public_key=a.public_key, device=a.arena_device,
                 seed=seed, workers=a.workers, batch=a.batch, games=games, pairs=pairs,
                 processes=a.processes if a.arena_device == "cpu" else 1,
-                view=("both" if equal else "a") if full else "none",
+                view=view, finish=view if a.finish_search and not games else "none",
                 policy_a=lineup(a, one), policy_b=lineup(a, two) if equal else str(two),
                 sample_a=bool(games), sample_b=mirror, by_seed=not games and panel,
                 output=(path / f"{label}.jsonl.gz") if games else None)

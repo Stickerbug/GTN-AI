@@ -123,9 +123,13 @@ def main():
     args.out.mkdir(parents=True)
     for part in ("opening", "battle"):
         policy = getattr(new, part)
+        source = getattr(old, part)
+        # A projection-only move keeps the trained parent. Using the current
+        # digest as its own parent would invalidate legitimate paired retests.
+        parent = source.parent if args.same_projection else source.digest
         save_epoch(args.out / (part + ".pt"), dict(
             format=FORMAT, weights=policy.net.state_dict(), epoch=1, opponent_view="full",
-            fingerprint=fp, digest=policy.digest, parent=getattr(old, part).digest,
+            fingerprint=fp, digest=policy.digest, parent=parent,
             objective="same-projection" if args.same_projection else "zero-extend-effects",
             previous_fingerprint=prior, tactics=policy.tactics, draft_comparison=policy.draft))
     (args.out / "proof.json").write_text(json.dumps(report, indent=2) + "\n")
