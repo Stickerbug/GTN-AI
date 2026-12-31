@@ -208,8 +208,13 @@ def partitions(args, field, workers, work):
         yield part, slice(start, end)
 
 
+def _per_seed(args):
+    return 1 if args.games or getattr(args, "share_seats", False) else 2
+
+
 def _counters(args):
-    return [Counter() for _ in range(4 if getattr(args, "reference_a", None) else 2)]
+    forked = getattr(args, "reference_a", None) or getattr(args, "share_seats", False)
+    return [Counter() for _ in range(4 if forked else 2)]
 
 
 def parallel(args, fixed, workers):
@@ -231,7 +236,7 @@ def parallel(args, fixed, workers):
                 games, actions, names, rules, n, errors = result
                 seeds = range(part.seed, part.seed + getattr(part, field))
                 if (errors or len(games) != len(seeds)
-                        or any(len(games.get(s, ())) != (1 if args.games else 2) for s in seeds)):
+                        or any(len(games.get(s, ())) != _per_seed(args) for s in seeds)):
                     raise RuntimeError(f"incomplete arena shard starting at {part.seed}: {errors[:3]}")
                 if ids is not None and (ids, fp) != (names, rules):
                     raise ValueError("inconsistent policies or rules between arena workers")
@@ -254,7 +259,11 @@ def run(args, *, jobs=None, continuation=None, prepare=None):
     start = time.monotonic()
     n = args.games or args.pairs
     reference = getattr(args, "reference_a", None)
-    if reference and (jobs is not None or args.games or args.output or args.sample_a or args.sample_b):
+    mirror = getattr(args, "share_seats", False)
+    if mirror and (reference or args.view == "a" or getattr(args, "opening_view", None) == "a"
+                   or getattr(args, "finish", "none") == "a" or getattr(args, "opponent_drafts", None) is not None):
+        raise ValueError("shared seats require the same visibility, finish settings and draft setup for both seats")
+    if (reference or mirror) and (jobs is not None or args.games or args.output or args.sample_a or args.sample_b):
         raise ValueError("matched policies require greedy swapped evaluation")
     if continuation and (jobs is None or args.output or args.sample_a or args.sample_b or args.view != "a"):
         raise ValueError("opponent continuations require greedy single-view trials")
@@ -296,10 +305,16 @@ def run(args, *, jobs=None, continuation=None, prepare=None):
     opening = getattr(args, "opening_view", None)
     shared_opening = getattr(args, "shared_opening", False)
     elapsed = time.monotonic() - start
-    if reference:
+    if (reference or mirror) and (errors or len(scores) != n):
+        raise RuntimeError(f"incomplete paired games: {errors[:3]}")
+    if mirror:
+        from .matched import swapped
+        scores, counts, shared = swapped(scores, counts, decisions)
+        result = report(scores, counts, identities, fingerprint, decisions + shared, elapsed, errors)
+        result["shared_decisions"] = shared
+        result["simulated_decisions"] = decisions
+    elif reference:
         from .matched import summarize
-        if errors or len(scores) != n:
-            raise RuntimeError(f"incomplete matched games: {errors[:3]}")
         result = summarize(scores, counts, identities, fingerprint, decisions, elapsed,
                            getattr(args, "by_seed", False), report)
     else:
@@ -329,10 +344,12 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
     align_events = align and getattr(args, "stage", None) == "opening"
     path = getattr(args, "fixed_drafts", None)
     opponent = getattr(args, "opponent_drafts", None)
+    mirror = getattr(args, "share_seats", False)
     if jobs is None:
-        jobs = (Episode(seed, side) for seed in range(args.seed, args.seed + n)
-                for side in ((seed % 2,) if args.games else (0, 1)))
-    size = min(args.batch, n if args.games else n * 2)
+        sides = range(_per_seed(args))
+        jobs = (Episode(seed, seed % 2 if args.games else side)
+                for seed in range(args.seed, args.seed + n) for side in sides)
+    size = min(args.batch, n * _per_seed(args))
     episodes = [next(jobs) for _ in range(size)]
     view = args.view
     opening = getattr(args, "opening_view", None)
@@ -344,11 +361,12 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
     finish = getattr(args, "finish", "none")
 
     reference = getattr(args, "reference_a", None)
-    if reference:
+    forked = bool(reference) or mirror
+    if forked:
         from .matched import Fork, MatchedPolicies
 
     def begin(ep):
-        if reference:
+        if forked:
             ep.fork = Fork()
         command = ep.start(view, opening)
         if finish != "none":
@@ -401,7 +419,7 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
         for _ in range(min(args.workers, size)):
             proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key,
                                                   require_full=view != "none", phase_views=opening is not None,
-                                                  checkpoint=bool(reference) or getattr(args, "checkpoint", False),
+                                                  checkpoint=forked or getattr(args, "checkpoint", False),
                                                   align_draft=align,
                                                   align_events=align_events, fixed_draft=path is not None,
                                                   opponent_draft=opponent is not None, compact=True,
@@ -452,8 +470,8 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
             return f"{kind}:{legacy[path].digest}" if path else kind
 
         identities = [identity(name, sample) for name, sample in zip(names, samples)]
-        if reference:
-            routed = MatchedPolicies(models, names[0], reference)
+        if forked:
+            routed = MatchedPolicies(models, names[0], names[1] if mirror else reference, mirror=mirror)
         stream = None
         if args.output:
             stream = stack.enter_context(gzip.open(args.output, "xt", encoding="utf-8", compresslevel=2))
@@ -484,7 +502,7 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
                             for side in (0, 1):
                                 if ep.actions[side, "finish_games"] and row["winner"] != (side ^ ep.swapped):
                                     ep.actions[side, "finish_misses"] += 1
-                        if reference:
+                        if forked:
                             score = ep.fork.complete(ep, score, counts)
                             if score is None:
                                 commands[i] = {"resume": True, "point": 0}
@@ -506,14 +524,14 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
                 actor = controller(ep, side, row)
                 name = names[actor]
                 default = row.pop("baseline", None) if models_only else row.pop("baseline")
-                if reference:
+                if forked:
                     ep.fork.steps += 1
                     if ep.fork.primary is not None and ep.fork.saved is not None:
                         index = ep.fork.restore(ep, row)
                         commands[i] = ep.record(row, identities[actor], index, 0., 0., False)
                         continue
-                    if side == 0 and ep.fork.primary is not None:
-                        name = reference
+                    if ep.fork.primary is not None and (mirror or side == 0):
+                        name = names[side ^ 1] if mirror else reference
                 if "winning_action" in row:
                     index = row["winning_action"]
                     if (finish != "both" and (finish != "a" or side != 0)) or not 0 <= index < len(row["legal_actions"]):
@@ -534,7 +552,7 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
                     elif name == "random-draft" or name.startswith("v24-random:"):
                         pick, logp = random_opening(row, ep.rng[side], default)
                     commands[i] = ep.record(row, identities[actor], pick, logp, 0., record[side])
-            if reference:
+            if forked:
                 routed.apply(predict, episodes, batch, commands)
                 continue
             for name, slots in predict.items():
@@ -562,6 +580,8 @@ def main():
         parser.add_argument("--sample-" + side, action="store_true", help="sample PPO actions")
     parser.add_argument("--reference-a",
                         help="compare a second greedy P3 policy against the same B, reusing shared play")
+    parser.add_argument("--share-seats", action="store_true",
+                        help="reuse play before the first disagreement in a symmetric greedy P3 seat swap")
     parser.add_argument("--shared-opening", action="store_true",
                         help="evaluate only battle play, both sides draft and mulligan with baseline")
     fixtures = parser.add_mutually_exclusive_group()

@@ -1,7 +1,7 @@
-"""Two greedy policies against the same opponent, sharing the actual prefix.
+"""Share play until two greedy P3 policy assignments first disagree.
 
-Each seat swap gets a separate prefix. Only the first different action needs a
-checkpoint. The reference controls its whole continuation.
+The other assignment either replaces A or exchanges both policies. The
+simulator keeps the physical seats fixed, including the visibility masks.
 """
 from __future__ import annotations
 
@@ -53,10 +53,11 @@ class Fork:
 class MatchedPolicies:
     """Run unchanged policy heads once while B retains the same observation boundary."""
 
-    def __init__(self, models, primary, reference):
+    def __init__(self, models, primary, reference, *, mirror=False):
         if primary not in models or reference not in models:
             raise ValueError("both versions of A must be P3 policies")
-        self.reference = reference
+        self.mirror = mirror
+        self.alternate = {primary: reference, reference: primary} if mirror else {primary: reference}
         self.stages = {}
         shared = {}
         for name, policy in models.items():
@@ -74,10 +75,12 @@ class MatchedPolicies:
             for i in slots:
                 ep = episodes[i]
                 battle = batch[i]["observation"]["round"] != 0
-                actor, other = self.stages[name][battle], self.stages[self.reference][battle]
+                actor = self.stages[name][battle]
                 tasks[actor].append((i, False))
-                if ep.side(batch[i]) == 0 and ep.fork.saved is None and actor is not other:
-                    tasks[other].append((i, True))
+                if ep.fork.primary is None and ep.fork.saved is None and (self.mirror or ep.side(batch[i]) == 0):
+                    other = self.stages[self.alternate[name]][battle]
+                    if actor is not other:
+                        tasks[other].append((i, True))
 
         choices, proposals = {}, {}
         for policy, tasks_for_head in tasks.items():
@@ -95,6 +98,20 @@ class MatchedPolicies:
                 ep.fork.branch(ep, row, proposals[i])
             action = ep.record(row, None, index, 0., 0., False)
             commands[i] = {"save": action, "point": 0} if save else action
+
+
+def swapped(paired, counts, decisions):
+    """Both rollouts used physical seat 0 as A. Invert the second one once."""
+    scores = {}
+    shared = total = 0
+    for seed, (pair,) in paired.items():
+        left, right, n, m, common = pair
+        scores[seed] = [left, 1. - right]
+        shared += common
+        total += n + m
+    if total != decisions + shared:
+        raise ValueError("shared seat prefix length mismatch")
+    return scores, [counts[0] + counts[3], counts[1] + counts[2]], shared
 
 
 def summarize(paired, counts, identities, fingerprint, decisions, elapsed, by_seed, report):

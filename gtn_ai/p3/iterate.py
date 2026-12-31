@@ -235,6 +235,7 @@ def main():
                 view=view, finish=view if a.finish_search and not games else "none",
                 policy_a=lineup(a, one), policy_b=lineup(a, two) if equal else str(two),
                 reference_a=lineup(a, reference) if reference else None,
+                share_seats=bool(equal and a.fixed_opening and not reference and not games),
                 sample_a=bool(games), sample_b=mirror, by_seed=not games and panel,
                 output=(path / f"{label}.jsonl.gz") if games else None)
             report = run(args)

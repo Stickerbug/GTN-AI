@@ -86,6 +86,8 @@ python -m gtn_ai.p3.arena "${ENGINE[@]}" --policy-a 'opening.pt|candidate.pt' \
 
 这种方法适合只改战斗局部选择的版本。`iterate --fixed-opening` 自动为同对手的两场评测复用开局，直接交锋保持独立。修改早期组牌时可能很快分歧，节省的时间较少。该功能要求模拟器支持保存局面，只适用于贪心换边评测，不与动作采样或样本导出混用。
 
+两个 P3 模型直接换座交手时，可使用 `--share-seats`。要求双方视野和斩杀检查设置一致，例如 `--view both --finish both`。首次分歧后分别续打，第二局的胜负和动作统计按换座后的模型归属计算。报告中的 `decisions` 仍按完整两局计数，`shared_decisions` 为省下的重复决策数，`simulated_decisions` 为实际模拟数。与 `--reference-a`、`--opponent-drafts` 互斥。固定开局模型的自动轮换在直接交手时使用此选项。
+
 ### 短线斩杀检查
 
 `--finish a` 给 A 开启检查，`--finish both` 给双方开启。仅用于贪心评估，检查方需要在战斗阶段拥有完整的对手视野。参数默认关闭。训练、采样和记录模型轨迹时保持关闭，避免混入未经模型选择的动作。
