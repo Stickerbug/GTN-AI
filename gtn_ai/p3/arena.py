@@ -25,13 +25,41 @@ except ImportError:
     decode_batch = json.loads
 
 
+def unpack_piles(rows, cards):
+    """Expand visible pile cards in worker output order, including after a rewind.
+
+    Only the offline engine may send a dictionary. Stored samples and policies
+    always use ordinary schema-v3 observations, also with older engines.
+    """
+    for row in rows:
+        if not row:
+            continue
+        if "pile_cards" in row:
+            cards.extend(row.pop("pile_cards"))
+        obs = row.get("observation")
+        if not cards or not obs or "deck_count" not in obs["self"]:
+            continue
+        for side in (obs["self"], obs["opponent"]):
+            for zone in ("deck", "discard", "exile"):
+                for entry in side.get(zone, ()):
+                    if type(entry["card"]) is int:
+                        entry["card"] = cards[entry["card"]].copy()
+                ordered = side.get(zone + "_ordered", ())
+                for slot, card in enumerate(ordered):
+                    if type(card) is int:
+                        ordered[slot] = dict(cards[card], slot=slot)
+    return rows
+
+
 @contextmanager
 def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
            *, require_full=False, checkpoint=False, phase_views=False, align_draft=False, align_events=False,
-           fixed_draft=False, opponent_draft=False):
+           fixed_draft=False, opponent_draft=False, compact=False):
     # Do not pass database paths, service configuration, or signing secrets.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
     env.update(GTN_INSTANCE="dev", TOKIO_WORKER_THREADS="1")
+    if compact:
+        env["GTN_LAB_PILES"] = "1"
     if vanilla:
         env["GTN_VANILLA_MOD"] = str(vanilla.resolve(strict=True))
     if public_key:
@@ -234,16 +262,18 @@ def run(args, *, jobs=None, continuation=None):
     models, legacy = {}, {}
     with ExitStack() as stack:
         workers = []
+        dictionaries = []
         for _ in range(min(args.workers, size)):
             proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key,
                                                   require_full=view != "none", phase_views=opening is not None,
                                                   checkpoint=getattr(args, "checkpoint", False), align_draft=align,
                                                   align_events=align_events, fixed_draft=path is not None,
-                                                  opponent_draft=opponent is not None))
+                                                  opponent_draft=opponent is not None, compact=True))
             if workers and fp != fingerprint:
                 raise ValueError("inconsistent game versions")
             fingerprint = fp
             workers.append(proc)
+            dictionaries.append([])
         for name, sample in zip(names, samples):
             if sample and "|" in name:
                 raise ValueError("sample from an individual checkpoint for PPO")
@@ -297,7 +327,7 @@ def run(args, *, jobs=None, continuation=None):
                 line = proc.stdout.readline()
                 if not line:
                     raise RuntimeError(f"arena worker {w} stopped")
-                batch[w::len(workers)] = decode_batch(line)
+                batch[w::len(workers)] = unpack_piles(decode_batch(line), dictionaries[w])
             commands = [None] * size
             predict = defaultdict(list)
             for i, row in enumerate(batch):

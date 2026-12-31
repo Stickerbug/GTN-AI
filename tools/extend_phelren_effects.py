@@ -9,7 +9,7 @@ from pathlib import Path
 
 import torch
 
-from gtn_ai.p3.arena import decode_batch, engine
+from gtn_ai.p3.arena import decode_batch, engine, unpack_piles
 from gtn_ai.p3.features import EFFECT_BUCKETS, FORMAT, VOCAB, greedy_index, rules
 from gtn_ai.p3.model import Network, Policy, StagedPolicy, digest_of, load_policy
 from gtn_ai.p3.train import save_epoch
@@ -18,7 +18,7 @@ from gtn_ai.p3.train import save_epoch
 def expand(policy, fingerprint):
     state = policy.net.state_dict()
     table = state["emb.weight"]
-    if policy.tactics is not None or policy.opponent_view != "full" or table.shape[0] != VOCAB:
+    if policy.tactics is not None or policy.draft is not None or policy.opponent_view != "full" or table.shape[0] != VOCAB:
         raise ValueError("expected a full-view predecessor without the separate effects table")
     state["emb.weight"] = torch.nn.functional.pad(table, (0, 0, 0, EFFECT_BUCKETS))
     net = Network()
@@ -43,7 +43,7 @@ def previous_row(row, previous, counts, *, same=False):
     return dict(row, observation=obs)
 
 
-def compare(before, after, old, new, seeds, *, same=False):
+def compare(before, after, old, new, seeds, *, same=False, cards=None):
     counts = Counter()
     commands = [dict(seed=i, full_view=1 << (i % 2)) for i in seeds]
     while any(c is not None for c in commands):
@@ -52,6 +52,8 @@ def compare(before, after, old, new, seeds, *, same=False):
             worker.stdin.write(line)
             worker.stdin.flush()
         a, b = (decode_batch(w.stdout.readline()) for w in (before, after))
+        if cards is not None:
+            unpack_piles(b, cards)
         ids = []
         for i, (cmd, left, right) in enumerate(zip(commands, a, b, strict=True)):
             if cmd is None:
@@ -93,7 +95,7 @@ def main():
     counts = Counter()
     cfg = args.game, args.vanilla, args.public_key
     with (engine(args.previous_engine, *cfg, require_full=True) as (before, prior),
-          engine(args.engine, *cfg, require_full=True) as (after, fp)):
+          engine(args.engine, *cfg, require_full=True, compact=True) as (after, fp)):
         if old.fingerprint != prior or prior == fp:
             p.error("expected the actual predecessor and updated projection engines")
         if args.same_projection:
@@ -101,16 +103,17 @@ def main():
                 p.error("matching a refactor requires a full-view model and at least 64 games")
 
             def unchanged(policy):
-                return Policy(policy.net, fp, policy.digest, "cpu", policy.opponent_view, policy.tactics)
+                return Policy(policy.net, fp, policy.digest, "cpu", policy.opponent_view, policy.tactics, policy.draft)
 
             new = StagedPolicy(unchanged(old.opening), unchanged(old.battle))
         else:
             new = StagedPolicy(expand(old.opening, fp), expand(old.battle, fp))
         # The wire batch size must remain constant for the engine lifetime.
         size = max(i for i in range(1, 65) if args.games % i == 0)
+        cards = []
         for seed in range(args.seed, args.seed + args.games, size):
             counts.update(compare(before, after, old, new, range(seed, seed + size),
-                                  same=args.same_projection))
+                                  same=args.same_projection, cards=cards))
     if counts["games"] != args.games or not counts["opponent.active"]:
         raise ValueError("insufficient live effects for an upgrade")
     report = dict(previous=prior, fingerprint=fp, seed=args.seed, coverage=dict(counts),
@@ -124,7 +127,7 @@ def main():
             format=FORMAT, weights=policy.net.state_dict(), epoch=1, opponent_view="full",
             fingerprint=fp, digest=policy.digest, parent=getattr(old, part).digest,
             objective="same-projection" if args.same_projection else "zero-extend-effects",
-            previous_fingerprint=prior, tactics=policy.tactics))
+            previous_fingerprint=prior, tactics=policy.tactics, draft_comparison=policy.draft))
     (args.out / "proof.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
 
