@@ -26,6 +26,9 @@ set -u
 export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export PHELREN_FORECAST_GRAPH="${PHELREN_FORECAST_GRAPH:-1}"
+# Leave capacity for gzip decoding, joining the feature chunks and host copies.
+cpus=${SLURM_CPUS_PER_TASK:-1}
+export PHELREN_PACK_WORKERS="${PHELREN_PACK_WORKERS:-$((cpus > 2 ? cpus - 2 : 1))}"
 unset PYTHONPATH PYTHONHOME
 py="$root/env-dtk2610/bin/python"
 if [[ ! -x "$py" ]]; then

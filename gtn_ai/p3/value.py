@@ -122,8 +122,60 @@ def horizons(line, start, base):
     return [base + i if i < len(line) else -1 for i in offsets]
 
 
+def _chunk(lines):
+    """Encode complete lines independently. The parent verifies the matched roots."""
+    vocab, meta = {}, []
+    dense, values = array("f"), array("f")
+    rows, cols = array("i"), array("i")
+    count = 0
+    for seed, point, score, starts, line in map(decode_batch, lines):
+        if score not in (0, .5, 1) or (point is not None and starts):
+            raise ValueError("invalid replay point or outcome")
+        # Alternative lines share their first position with the original.
+        skip = 0 if point is None else 1
+        roots = []
+        for start in (starts if point is None else [0]):
+            if not 0 <= start < len(line):
+                raise ValueError(f"incorrect position for seed {seed}")
+            roots.append((line[start], horizons(line, start, -skip)))
+        if skip:
+            line = line[skip:]
+        meta.append((seed, point, score, roots, len(line)))
+        for frame in line:
+            x, tokens = features(frame)
+            dense.extend(x)
+            for key, weight in tokens.items():
+                rows.append(count)
+                cols.append(vocab.setdefault(key, len(vocab)))
+                values.append(weight)
+            count += 1
+    return meta, list(vocab), dense, rows, cols, values
+
+
+def _chunks(paths):
+    from itertools import islice
+
+    for path in paths:
+        with gzip.open(path, "rb") as stream:
+            while lines := list(islice(stream, 80)):
+                yield lines
+
+
+def _packed(paths):
+    workers = int(os.environ.get("PHELREN_PACK_WORKERS", "1"))
+    if not 1 <= workers <= 32:
+        raise ValueError("PHELREN_PACK_WORKERS must be between 1 and 32")
+    if workers == 1:
+        yield from map(_chunk, _chunks(paths))
+    else:
+        from multiprocessing import get_context
+
+        # Consume the chunks in file order, even when a matched pair straddles a boundary.
+        with get_context("spawn").Pool(workers) as pool:
+            yield from pool.imap(_chunk, _chunks(paths))
+
+
 def pack(paths, rows):
-    # Rows have already passed the policy, seat, game outcome and rules checks.
     groups = defaultdict(list)
     for i, row in enumerate(rows):
         groups[row["seed"]].append(i)
@@ -132,39 +184,37 @@ def pack(paths, rows):
     dense, values, scores = array("f"), array("f"), array("f")
     folds = array("i")
     pair = [None] * len(rows)
-    for path in paths:
-        with gzip.open(path, "rb") as stream:
-            for seed, point, score, starts, line in map(decode_batch, stream):
-                if score not in (0, .5, 1):
-                    raise ValueError("invalid position outcome")
+    for meta, keys, x, ix, ci, v in _packed(paths):
+        # Local indices make transport cheap. Extend the global vocabulary in
+        # first-seen order so that worker count cannot change initialization.
+        remap = np.array([vocab.setdefault(k, len(vocab)) for k in keys], np.int32)
+        rows_ix.frombytes((np.frombuffer(ix, np.int32) + len(scores)).tobytes())
+        cols.frombytes(remap[np.frombuffer(ci, np.int32)].tobytes())
+        dense.extend(x)
+        values.extend(v)
+        for seed, point, score, roots, n in meta:
+            if point is None:
+                if seed in seen or len(roots) != len(groups[seed]):
+                    raise ValueError("duplicate or inconsistent position group")
+                seen.add(seed)
+                indices = groups[seed]
+            else:
+                if not 0 <= point < len(groups[seed]):
+                    raise ValueError("unexpected replay point")
+                indices = [groups[seed][point]]
+            for i, (frame, offsets) in zip(indices, roots, strict=True):
+                r = rows[i]
+                if frame != r["snapshot"] or r["control" if point is None else "treatment"] != score:
+                    raise ValueError(f"incorrect position for seed {seed}")
+                offsets = [j + len(scores) if j >= 0 else -1 for j in offsets]
                 if point is None:
-                    if seed in seen or len(starts) != len(groups[seed]):
-                        raise ValueError("duplicate or inconsistent position group")
-                    seen.add(seed)
-                    for index, start in zip(groups[seed], starts, strict=True):
-                        r = rows[index]
-                        if not 0 <= start < len(line) or r["control"] != score or line[start] != r["snapshot"]:
-                            raise ValueError(f"incorrect control position for seed {seed}")
-                        active[index] = horizons(line, start, len(scores))
+                    active[i] = offsets
+                elif i in active:
+                    pair[i] = [active.pop(i), offsets]
                 else:
-                    if starts or not 0 <= point < len(groups[seed]):
-                        raise ValueError("unexpected replay point")
-                    index = groups[seed][point]
-                    r = rows[index]
-                    if index not in active or r["treatment"] != score or not line or line[0] != r["snapshot"]:
-                        raise ValueError(f"incorrect alternative position for seed {seed}")
-                    pair[index] = [active.pop(index), horizons(line, 0, len(scores) - 1)]
-                    # The restored start has already been included on the control line.
-                    line = line[1:]
-                for frame in line:
-                    x, tokens = features(frame)
-                    dense.extend(x)
-                    for key, weight in tokens.items():
-                        rows_ix.append(len(scores))
-                        cols.append(vocab.setdefault(key, len(vocab)))
-                        values.append(weight)
-                    scores.append(score)
-                    folds.append(seed % 5)
+                    raise ValueError(f"unexpected alternative for seed {seed}")
+            scores.extend([score] * n)
+            folds.extend([seed % 5] * n)
     if active or any(p is None for p in pair) or len(set(folds)) < 2:
         raise ValueError("incomplete position data or insufficient independent folds")
     dense = torch.frombuffer(dense, dtype=torch.float32).view(len(scores), -1)

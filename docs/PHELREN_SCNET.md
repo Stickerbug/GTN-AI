@@ -8,6 +8,8 @@
 
 环境依赖包含 `orjson`，用于读取引擎响应和训练记录。已有环境若缺少它，可以在计算前用同一套 Python 安装 `tools/scnet/requirements.txt` 中指定的版本。缺少时仍可用标准库运行。
 
+批量读取战斗轨迹时，8 核作业默认留 2 核处理解压和汇总，6 个工作进程处理局面。小批试跑可以在提交前设置 `export PHELREN_PACK_WORKERS=1`，省去启动时间。
+
 位置预测只需一张卡。本目录的 `train.sbatch` 在 DTK 26.10 下默认开启 `PHELREN_FORECAST_GRAPH=1`，让完整批次复用计算图。直接从命令行运行训练模块时默认关闭。若加速库不支持图捕获，改用 `PHELREN_FORECAST_GRAPH=0` 并从已校验的对照样本重新拟合，无需重跑采样。
 
 单卡模式也需要加载 OpenMPI。海光 PyTorch 依赖 `libmpi.so.40` 中的 `MPIX_Query_rocm_support`，已确认 4.1.5 缺少该符号。准备脚本用 `ldd -r` 逐项检查扩展依赖和符号，结果保存在 `packages/runtime-libs.txt`。
