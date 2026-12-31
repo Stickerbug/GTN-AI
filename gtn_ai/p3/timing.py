@@ -42,7 +42,17 @@ class Timing(nn.Module):
         self.register_buffer("weight", weight)
         self.register_buffer("bias", nn.functional.pad(bias, (0, 1)))
 
-    def forward(self, logits, moves, kinds, context, ranker):
+        self.keep_play = False
+        self.planner = None
+        if "planner" in params:
+            from .turn_plan import TurnPlan
+            self.planner = TurnPlan(params["planner"], labels)
+
+    @property
+    def handles_sequence(self):
+        return self.planner is not None or self.keep_play
+
+    def forward(self, logits, moves, kinds, context, ranker, plans=None):
         end = moves[..., STOP] > .5
         stop = end.float().argmax(1, keepdim=True)
         move = ranker._pick(logits.masked_fill(end, -1e9))
@@ -51,7 +61,8 @@ class Timing(nn.Module):
         def take(pos):
             return moves.gather(1, pos[..., None].expand(-1, -1, moves.shape[-1]))
 
-        delta = (take(move) - take(stop)).clamp(-3, 3)
+        raw_delta = take(move) - take(stop)
+        delta = raw_delta.clamp(-3, 3)
         ids = kinds.gather(1, move)
         base = ranker.gain(context[:, None], delta, kinds.gather(1, stop), ids)
         gap = logits.gather(1, move) - logits.gather(1, stop)
@@ -59,9 +70,36 @@ class Timing(nn.Module):
         score = x @ self.weight + self.bias[ids]
         candidate = torch.where(score > 0, move, stop)
         active = (delta[..., PLAY] > .5) | (delta[..., TRIGGER] > .5)
-        change = active & end.any(-1, keepdim=True) & (score.abs() > self.threshold) & (candidate != current)
-        selected = torch.arange(logits.shape[1], device=logits.device) == candidate
-        return torch.where(change & selected, logits.amax(-1, keepdim=True) + 1, logits)
+        eligible = active & end.any(-1, keepdim=True)
+        change = eligible & (score.abs() > self.threshold) & (candidate != current)
+        slots = torch.arange(logits.shape[1], device=logits.device)
+        selected = slots == candidate
+        prior = torch.where(change & selected, logits.amax(-1, keepdim=True) + 1, logits)
+        if not self.handles_sequence:
+            return prior
+
+        # If the prior would stop, its second score may refer to a card
+        # that the play-order model would replace. Run that model once.
+        force = eligible & (current == stop) & (slots == move)
+        live = torch.where(force, logits.amax(1, keepdim=True) + 1, logits)
+        if ranker.sequence is not None:
+            live = ranker.sequence(live, moves, kinds, context, ranker)
+        play = ~eligible | (ranker._pick(prior) != stop)
+        scores = torch.where(play, live, prior)
+        if self.planner is not None:
+            chosen = ranker._pick(live)
+            gain = self.planner(score, gap, current == move, play, chosen != move,
+                                context, raw_delta[:, 0], ids, plans, chosen, eligible)
+            switch = eligible & (gain.abs() > self.planner.threshold) & ((gain > 0) != play)
+            selected = slots == torch.where(play, stop, chosen)
+            scores = torch.where(switch & selected, scores.amax(1, keepdim=True) + 1, scores)
+        # Keep the actual active choice immediately below end-turn in
+        # paired trials. This needs no extra network call per decision.
+        if self.keep_play:
+            stopped = eligible & (ranker._pick(scores) == stop)
+            runner = torch.where(end, live.amax(1, keepdim=True) + 1, live)
+            scores = torch.where(stopped, runner, scores)
+        return scores
 
 
 def examples(paths, policy, *, positions=False):

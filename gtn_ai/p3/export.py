@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import io
 import json
 from pathlib import Path
@@ -28,10 +29,53 @@ class _SumRows(torch.autograd.Function):
         return graph.op("ScatterND", base, indices, vectors, reduction_s="add")
 
 
+def _tree_op(plan):
+    """Lower the trees to one standard ONNX-ML operator in the single-seat graph."""
+    from collections import defaultdict
+
+    nodes = list(zip(plan.feature.tolist(), plan.cut.tolist(), plan.left.tolist(),
+                     plan.right.tolist(), plan.value.tolist(), strict=True))
+    bounds = plan.roots.tolist() + [len(nodes)]
+    attr = defaultdict(list)
+    for tree, (start, end) in enumerate(zip(bounds, bounds[1:])):
+        for i, (column, cut, left, right, weight) in enumerate(nodes[start:end]):
+            leaf = left == right == start + i
+            attr["nodes_treeids_i"].append(tree)
+            attr["nodes_nodeids_i"].append(i)
+            attr["nodes_featureids_i"].append(column)
+            attr["nodes_modes_s"].append("LEAF" if leaf else "BRANCH_LEQ")
+            attr["nodes_values_f"].append(cut)
+            attr["nodes_truenodeids_i"].append(0 if leaf else left - start)
+            attr["nodes_falsenodeids_i"].append(0 if leaf else right - start)
+            if leaf:
+                attr["target_treeids_i"].append(tree)
+                attr["target_nodeids_i"].append(i)
+                attr["target_ids_i"].append(0)
+                attr["target_weights_f"].append(weight)
+
+    evaluate = plan.evaluate
+
+    class Ensemble(torch.autograd.Function):
+        @staticmethod
+        def symbolic(graph, x, *buffers):
+            output = graph.op("ai.onnx.ml::TreeEnsembleRegressor", x, n_targets_i=1, **attr)
+            return output.setType(x.type().with_sizes([1, 1]))
+
+        @staticmethod
+        def forward(ctx, x, *buffers):
+            return evaluate(x)
+
+    return lambda x: Ensemble.apply(x, *plan.buffers())
+
+
 class SingleSeat(torch.nn.Module):
     def __init__(self, policy):
         super().__init__()
         self.net, self.ranker, self.composer = policy.net, policy.ranker, policy.composer
+        if self.ranker is not None and self.ranker.planning is not None:
+            self.ranker = copy.deepcopy(self.ranker)
+            planner = self.ranker.timing.planner
+            planner.evaluate = _tree_op(planner)
 
     def forward(self, ids, weights, indices, actions, *extra):
         # Dynamic, weighted segmented sum; no padded [menu, max_features, d] tensor.
@@ -47,12 +91,13 @@ class SingleSeat(torch.nn.Module):
 
 def trace(policy, example):
     ranker = policy.ranker
-    args = inputs(example, ranker.labels, ranker.responses, ranker.budget, ranker.equipment) if ranker else inputs(example)
+    args = (inputs(example, ranker.labels, ranker.responses, ranker.budget, ranker.equipment, ranker.planning)
+            if ranker else inputs(example))
     if policy.composer is not None:
         from .composition import inputs as draft_inputs
         args["draft_terms"] = draft_inputs(example, policy.composer.labels)
     per_action = {"actions", "logits", "moves", "kinds", "groups", "response_roles", "response_features",
-                  "equipment_slots"}
+                  "equipment_slots", "plan"}
     axes = {name: {0: "options" if name in per_action else "tokens"}
             for name in [*args, "logits"] if name != "context"}
     if "draft_terms" in args:
@@ -114,6 +159,8 @@ def export(policy, rows, output, opening=None):
             meta["response_labels"] = json.dumps(policy.tactics["response"]["labels"], separators=(",", ":"))
         if policy.ranker.equipment is not None:
             meta["equipment_labels"] = json.dumps(policy.tactics["equipment"]["labels"], separators=(",", ":"))
+        if policy.ranker.planning is not None:
+            meta["planning_terms"] = json.dumps(list(policy.ranker.planning.labels), separators=(",", ":"))
     predictor = policy
     if opening:
         predictor = StagedPolicy(opening, policy)

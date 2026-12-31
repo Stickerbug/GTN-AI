@@ -501,6 +501,24 @@ python -m gtn_ai.p3.timing runs/turns.jsonl.gz --positions runs/turns.positions.
 
 用生成原局的战斗权重作为 `--init`。如果主动排序更新，要从更新后的权重重新采样和拟合。评估时分别报告对不同对手的换座得分，另做只改一次和整局持续改选的对照。有些动作单次影响很小，重复多次却会改变整局节奏。
 
+#### 按继续出牌后剩下的手牌和资源复核
+
+先用带出牌排序和停手判断的 PyTorch 模型采集新样本。采集时若原策略停手，程序会算出继续时实际会打出的牌和目标，包括排序对原选择的调整。普通对战不需要保存这个备选项。
+
+```bash
+python -m pip install -e '.[training,arena,p3-planning]'
+P='runs/opening.pt|runs/ordered.pt'
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast end_turn \
+  --uniform-sites --sites 5 --policy-a "$P" --policy-b "$P" \
+  --trials 6144 --seed 1610001 --output runs/choices.jsonl.gz
+python -m gtn_ai.p3.train_turn_plan runs/choices.jsonl.gz \
+  --init runs/ordered.pt --output runs/plan.pt
+```
+
+每个分支只改变当下动作，再按同一策略打完。训练目标为「继续打的终局得分减去现在停手的终局得分」，胜、平、负分别计 1、0.5、0。若采样时另加 `--continuation-b`，可以用 `--continuation-weight .32` 将第二个对手的结果计入 32%。切分训练和评估时应以整局种子为单位。
+
+复核依据包括出牌后剩余的手牌空间、能量、魔力、能否反制、标签、对手手牌和接下来可能摸到的牌。在普通规则下按回复 5 E、最多抽 3 张估算。状态、费用调整和结算顺序可能改变实际结果。模型只在双方手牌可见、估计分差的绝对值超过阈值（默认 0.025）且与原决策不同时改选。估计分差属于动作排序依据，不是校准后的胜率。训练需要 LightGBM，运行导出的单席 ONNX 模型只需要 `p3-runtime`。
+
 ### 下一张先出哪张
 
 先由原策略决定是否继续。若选择了主动出牌或发动装备，再比较至多两张其他牌。每张牌只考虑原策略最看好的目标和副本，手牌与已装备的同名牌分开。相近的候选中有未知标签时保留原选择。结束回合与反制不参与改选。

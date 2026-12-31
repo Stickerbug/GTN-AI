@@ -467,6 +467,12 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
                 if model.fingerprint != fingerprint:
                     raise ValueError(f"{name}: model and arena rules differ")
                 models[name] = model
+        if getattr(args, "contrast", None) == "end_turn":
+            actor = models.get(names[0])
+            ranker = getattr(getattr(actor, "battle", actor), "ranker", None)
+            if ranker is not None and ranker.timing is not None and ranker.sequence is not None:
+                ranker.timing.keep_play = True
+
         def identity(name, sample):
             if name in models:
                 return ("" if sample else "greedy:") + models[name].digest

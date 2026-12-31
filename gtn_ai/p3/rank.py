@@ -47,6 +47,7 @@ class Ranker(nn.Module):
             from .timing import Timing
             self.timing = Timing(data["timing"], len(self.labels))
 
+        self.planning = self.timing.planner.terms if self.timing and self.timing.planner is not None else None
         self.sequence = sequence.Sequence(data["sequence"], self.labels) if "sequence" in data else None
         self.responses = None
         response = data.get("response")
@@ -89,10 +90,12 @@ class Ranker(nn.Module):
         gain = delta @ self.scale + self.identity[right] - self.identity[left]
         return gain + ((context @ self.cross) * delta[..., :tactics.MOVE]).sum(-1)
 
-    def _compare(self, logits, context, moves, kinds, groups, first, second, close):
+    def _compare(self, logits, context, moves, kinds, groups, first, second, close, plans=None):
         scores = self._order(logits, context, moves, kinds, groups, first, second, close)
         if self.timing is not None:
-            scores = self.timing(scores, moves, kinds, context, self)
+            scores = self.timing(scores, moves, kinds, context, self, plans)
+            if self.timing.handles_sequence:
+                return scores
         if self.sequence is not None:
             scores = self.sequence(scores, moves, kinds, context, self)
         return scores
@@ -149,7 +152,11 @@ class Ranker(nn.Module):
 
     def forward(self, logits, context, moves, kinds, groups, *extra):
         args = logits[None], context[None], moves[None], kinds[None], groups[None]
-        scores = self._compare(*args, *self.finalists(args[0], args[-1]))
+        if self.planning is not None:
+            *extra, plans = extra
+        else:
+            plans = None
+        scores = self._compare(*args, *self.finalists(args[0], args[-1]), plans)
         if self.responses is not None:
             scores = self._respond(scores, extra[0][None], extra[1][None])
         if self.equipment is not None:
@@ -220,7 +227,8 @@ class Ranker(nn.Module):
         moves[needed] = torch.tensor(features, dtype=logits.dtype)
         kinds[needed] = torch.tensor(labels)
         context = torch.tensor(contexts, dtype=logits.dtype).clamp_(-3, 3)
-        logits[cases] = self._compare(z, context, moves, kinds, group, first, second, close)
+        plans = [rows[i] for i in cases.tolist()] if self.planning is not None else None
+        logits[cases] = self._compare(z, context, moves, kinds, group, first, second, close, plans)
         return logits
 
 
