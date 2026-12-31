@@ -56,7 +56,11 @@ def terms(row):
     mine = Counter(c["def_id"] for c in a["draft_picks"])
     theirs = Counter(c["def_id"] for c in seen)
     progress = len(a["draft_picks"]) / a["draft_target"] - .5
-    axes = curve(a["draft_picks"]) + curve(seen)
+    axes = [.32 * min(2., max(-2., z)) for z in curve(a["draft_picks"]) + curve(seen)]
+    own = [(name, .28 * min(num, 2)) for name, num in mine.items()]
+    opposing = [(name, .23 * min(num, 2)) for name, num in theirs.items()]
+    setup = a["opening_event"]["id"]
+    response = (b.get("opening_event") or {}).get("id")
 
     def card(key):
         n = mine[key]
@@ -67,18 +71,21 @@ def terms(row):
         yield ("theirs", key), .5 * min(theirs[key], 2)
         yield ("time", key), .85 * progress
         yield ("swap", key), .4 * (a["rerolls"] / 3 - .5)
-        yield ("event", key, a["opening_event"]["id"]), .35
-        yield ("foe", key, (b.get("opening_event") or {}).get("id")), .2
-        for i, z in enumerate(axes):
-            yield ("axis", key, i), .32 * min(2., max(-2., z))
+        yield ("event", key, setup), .35
+        yield ("foe", key, response), .2
+        for i, value in enumerate(axes):
+            yield ("axis", key, i), value
         # Symmetric synergy on one side, opposite signs across the table.
-        for other, num in mine.items():
-            if other != key:
-                yield ("pair", min(key, other), max(key, other)), .28 * min(num, 2)
-        for other, num in theirs.items():
-            if other != key:
-                sign = 1 if key < other else -1
-                yield ("counter", min(key, other), max(key, other)), sign * .23 * min(num, 2)
+        for other, value in own:
+            if key < other:
+                yield ("pair", key, other), value
+            elif key != other:
+                yield ("pair", other, key), value
+        for other, value in opposing:
+            if key < other:
+                yield ("counter", key, other), value
+            elif key != other:
+                yield ("counter", other, key), -value
 
     return progress, [redraw(a) if x["kind"] == "draft_reroll" else card(x["payload"]["def_id"])
                       for x in row["legal_actions"]]

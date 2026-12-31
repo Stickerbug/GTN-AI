@@ -73,11 +73,24 @@ class Exchange(nn.Module):
         return torch.where(match, scores.max() + 1, scores)
 
     def revise(self, rows, logits):
+        # Vectorize hands with matching offer count and hand size. Small
+        # groups cost less to score individually. No padded swaps are legal.
+        by_shape = {}
         for i, row in enumerate(rows):
             actions = row["legal_actions"]
             if actions[0]["kind"] == "mulligan_submit":
-                scores = logits[i, :len(actions)]
-                scores.copy_(self(scores, *tensors(row, self.labels)))
+                args = tensors(row, self.labels)
+                by_shape.setdefault(args[0].shape, []).append((i, args))
+        for (width, _), entries in by_shape.items():
+            if len(entries) < 4:
+                for i, args in entries:
+                    scores = logits[i, :width]
+                    scores.copy_(self(scores, *args))
+                continue
+            ids, arrays = zip(*entries)
+            ids = list(ids)
+            values = (torch.stack(columns) for columns in zip(*arrays, strict=True))
+            logits[ids, :width] = torch.vmap(self)(logits[ids, :width], *values)
         return logits
 
 

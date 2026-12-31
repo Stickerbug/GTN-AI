@@ -43,10 +43,16 @@ def effect_token(side, key):
     return VOCAB + 2 * (token("layer", key) % (EFFECT_BUCKETS // 2)) + int(side == "opponent")
 
 
+# Common costs, resource counts and damage scales repeat across many menus.
+@lru_cache(8192)
+def _number(prefix, key, x, feature):
+    return feature(prefix, key), log1p(abs(x)) * (1 if x > 0 else -1)
+
+
 def numbers(prefix, obj, feature=token, omit=()):
     for key, x in obj.items():
         if x and isinstance(x, (int, float)) and key not in omit:
-            yield feature(prefix, key), log1p(abs(x)) * (1 if x > 0 else -1)
+            yield _number(prefix, key, x, feature)
 
 
 def card_features(card):

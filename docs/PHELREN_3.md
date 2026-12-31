@@ -176,7 +176,7 @@ python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --candidate runs/draft
 
 同一局中，开局事件与选牌共享重抽机会。要估计用掉一次机会的代价，给 `--stage opening` 加上 `--contrast reroll_opening_event --align-draft --sites 3`。双方刷新事件时各用独立的随机序列，后续组牌和发牌也配对。两条路线中对手仍可根据公开的事件改变选牌。只有手里还有刷新机会时才做对照。重复出现的选择都计入各自的原局。
 
-也可以给 `trials` 指定 `--proposer runs/alternative.pt`，在另一个同规则全视野模型有不同意见时，比较这两个选择。仅在 A 决策时征求建议。两条路线做出这个选择之后都继续使用原策略。不能同时指定 `--contrast` 或 `--close-margin`。
+也可以给 `trials` 指定 `--proposer runs/alternative.pt`，在另一个同规则全视野模型有不同意见时，比较这两个选择。同批对局只在 A 的待比较决策处一起征求建议，恢复存点或续打分支时不再询问。两条路线做出这个选择之后都继续使用原策略。不能同时指定 `--contrast` 或 `--close-margin`。
 
 想知道是否值得消耗一次机会时，在 `trials` 用 `--contrast` 指定比较对象。战斗的 `response` 比较反制与放弃反制，`end_turn` 比较出牌或触发装备与结束回合。组牌的 `draft_reroll` 比较拿牌与重抽。原动作已是放弃、结束或重抽时，另一条路线选择模型打分最高的其余合法动作。否则用 `--contrast-rate` 控制抽查比例，默认全采。这个比例只影响取样，不影响正常对局。不能和 `--close-margin` 同用。
 

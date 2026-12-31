@@ -55,7 +55,9 @@ def unpack_piles(rows, cards):
                 entries = side.get(zone, ())
                 for slot, card in enumerate(entries):
                     if type(card) is int:
-                        entries[slot] = dict(cards[card], slot=slot)
+                        expanded = cards[card].copy()
+                        expanded["slot"] = slot
+                        entries[slot] = expanded
     return rows
 
 
@@ -248,7 +250,7 @@ def parallel(args, fixed, workers):
     return scores, counts, ids, fp, decisions, []
 
 
-def run(args, *, jobs=None, continuation=None):
+def run(args, *, jobs=None, continuation=None, prepare=None):
     start = time.monotonic()
     n = args.games or args.pairs
     reference = getattr(args, "reference_a", None)
@@ -288,7 +290,7 @@ def run(args, *, jobs=None, continuation=None):
     if workers > 1 and n > 1:
         batch = parallel(args, fixed, min(workers, n))
     else:
-        batch = _play(args, fixed, jobs, continuation)
+        batch = _play(args, fixed, jobs, continuation, prepare)
     scores, counts, identities, fingerprint, decisions, errors = batch
     view = args.view
     opening = getattr(args, "opening_view", None)
@@ -321,7 +323,7 @@ def run(args, *, jobs=None, continuation=None):
     return result
 
 
-def _play(args, fixed, jobs=None, continuation=None):
+def _play(args, fixed, jobs=None, continuation=None, prepare=None):
     n = args.games or args.pairs
     align = getattr(args, "align_draft", False)
     align_events = align and getattr(args, "stage", None) == "opening"
@@ -465,6 +467,8 @@ def _play(args, fixed, jobs=None, continuation=None):
                 if not line:
                     raise RuntimeError(f"arena worker {w} stopped")
                 batch[w::len(workers)] = unpack_piles(decode_batch(line), dictionaries[w])
+            if prepare is not None:
+                prepare(episodes, batch)
             commands = [None] * size
             predict = defaultdict(list)
             for i, row in enumerate(batch):

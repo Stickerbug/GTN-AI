@@ -63,6 +63,7 @@ class Trial(Episode):
         self.contrast, self.rate = contrast, rate
         self.positions = positions
         self.proposer = proposer
+        self.suggestion = None
         self.continuation, self.alternate = continuation, False
         self.timeline, self.starts = [], []
         self.deals = {} if continuation and phase == "draft" else None
@@ -106,12 +107,15 @@ class Trial(Episode):
         scores[index] = -math.inf
         return greedy_index(scores)
 
+    def eligible_root(self, row):
+        scan = self.reservoir is not None or (not self.next_choice and len(self.samples) < self.sites)
+        return self.point is None and scan and stage(row) == self.phase
+
     def alternative(self, row, index, logits):
         if self.proposer is not None:
-            # Only score potential roots. Replays and the opposing seat
-            # always keep their original policy and information boundary.
-            scores, _ = self.proposer.predict([row])[0]
-            suggestion = greedy_index(scores)
+            suggestion, self.suggestion = self.suggestion, None
+            if suggestion is None:
+                raise RuntimeError("missing batched trial proposal")
             if suggestion == index or move_key(row, suggestion) == move_key(row, index):
                 return None
             return suggestion
@@ -204,13 +208,11 @@ class Trial(Episode):
             self.next_choice = self.followup is not None
             index = self.sample["original" if self.arm in ("control", "rival_control") else "other"]
         elif self.side(row) == 0:
-            following = self.next_choice
-            if following:
+            scan = self.eligible_root(row)
+            if self.next_choice:
                 self.next_choice = False
                 index = self.follow(row, policy, index, logits)
-            # In the reservoir, consecutive decisions may each be a root.
-            scan = self.reservoir is not None or (not following and len(self.samples) < self.sites)
-            if self.point is None and scan and stage(row) == self.phase:
+            if scan:
                 alt = self.alternative(row, index, logits)
                 if alt is not None:
                     if opponent_view(row["observation"]) != "full":
@@ -421,6 +423,16 @@ def _collect(args):
     if sites < 1 or (sites > 1 and args.stage not in MULTI_SITE):
         raise ValueError("multiple checkpoints require opening, draft or battle trials")
 
+    def propose(episodes, batch):
+        # A checkpoint restore and both continuations must keep the policy
+        # that generated them. Score only new comparison sites on seat A.
+        ready = [(ep, row) for ep, row in zip(episodes, batch, strict=True)
+                 if ep is not None and "observation" in row and ep.side(row) == 0 and ep.eligible_root(row)]
+        if ready:
+            offers = proposer.predict([row for _, row in ready])
+            for (ep, _), (logits, _) in zip(ready, offers, strict=True):
+                ep.suggestion = greedy_index(logits)
+
     def emit(rows):
         counts["sampled_games"] += 1
         if uniform:
@@ -457,7 +469,7 @@ def _collect(args):
             jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate, positions,
                           proposer, bool(continuation), random_seats, uniform_sites=uniform)
                     for seed in range(args.seed, args.seed + args.trials))
-            report = run(cfg, jobs=jobs, continuation=continuation)
+            report = run(cfg, jobs=jobs, continuation=continuation, prepare=propose if proposer is not None else None)
         if continuation:
             counts["continuation"] = report["continuation"]
         expected = args.trials + counts["compared"] + counts["followups"]
