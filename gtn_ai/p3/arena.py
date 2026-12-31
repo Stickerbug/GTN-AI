@@ -32,12 +32,15 @@ def unpack_piles(rows, cards):
 
     Only the offline engine may send a dictionary. Stored samples and policies
     always use ordinary schema-v3 observations, also with older engines.
+    Policies read cards without mutating them. Intern only the engine's
+    static entries, keyed by definition and slot within this worker.
+    Customized cards are complete objects and never enter this table.
     """
     for row in rows:
         if not row:
             continue
         if "pile_cards" in row:
-            cards.extend(row.pop("pile_cards"))
+            cards.extend((card, {}) for card in row.pop("pile_cards"))
         obs = row.get("observation")
         if not cards or not obs:
             continue
@@ -47,7 +50,7 @@ def unpack_piles(rows, cards):
                 for zone in ("deck", "discard", "exile"):
                     for entry in side.get(zone, ()):
                         if type(entry["card"]) is int:
-                            entry["card"] = cards[entry["card"]].copy()
+                            entry["card"] = cards[entry["card"]][0]
                 ordered = ("deck_ordered", "discard_ordered", "exile_ordered", "hand", "revealed_hand")
             else:
                 ordered = ("draft_picks", "draft_options")
@@ -55,9 +58,10 @@ def unpack_piles(rows, cards):
                 entries = side.get(zone, ())
                 for slot, card in enumerate(entries):
                     if type(card) is int:
-                        expanded = cards[card].copy()
-                        expanded["slot"] = slot
-                        entries[slot] = expanded
+                        template, slots = cards[card]
+                        if slot not in slots:
+                            slots[slot] = dict(template, slot=slot)
+                        entries[slot] = slots[slot]
     return rows
 
 

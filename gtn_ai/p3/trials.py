@@ -19,7 +19,7 @@ from .positions import lineup, snapshot
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
 MULTI_SITE = ("opening", "draft", "battle", "mulligan")
 CONTRASTS = {"exchange": "mulligan", "sequence": "battle", "response": "battle", "end_turn": "battle",
-             "equipment": "battle", "draft_reroll": "draft", "reroll_opening_event": "opening"}
+             "equipment": "battle", "draft_menu": "draft", "draft_reroll": "draft", "reroll_opening_event": "opening"}
 DRAFT_TARGETS = ("all", "cards", "tested", "budget")
 
 
@@ -61,6 +61,7 @@ class Trial(Episode):
         super().__init__(seed, seed % 2)
         self.phase, self.emit, self.margin = phase, emit, margin
         self.contrast, self.rate = contrast, rate
+        self.shared_checkpoint = contrast in ("exchange", "draft_menu")
         self.positions = positions
         self.proposer = proposer
         self.suggestion = None
@@ -123,8 +124,13 @@ class Trial(Episode):
             # Every legal single-slot toggle shares the same pre-draw checkpoint.
             from .mulligan import neighbors
             offers = neighbors(row, index)
-            self.swaps = self.probe.sample(offers, min(self.sites, len(offers)))
-            return self.swaps[0] if self.swaps else None
+            self.variants = self.probe.sample(offers, min(self.sites, len(offers)))
+            return self.variants[0] if self.variants else None
+        if self.contrast == "draft_menu":
+            # One uniformly sampled offer, every alternative from the same
+            # checkpoint. A reroll is a legal choice on equal footing.
+            self.variants = [i for i in range(len(row["legal_actions"])) if i != index]
+            return self.variants[0] if self.variants else None
         if self.contrast == "equipment":
             if (row["observation"].get("pending") or {}).get("choice_type") != "choose_equipment":
                 return None
@@ -220,8 +226,8 @@ class Trial(Episode):
                     slot = self.checkpoint_slot()
                     if slot is not None:
                         sample = dict(row, seed=self.seed, stage=self.phase, policy=policy, original=index, other=alt)
-                        if self.contrast == "exchange":
-                            self.samples = [dict(sample, other=i) for i in self.swaps]
+                        if self.shared_checkpoint:
+                            self.samples = [dict(sample, other=i) for i in self.variants]
                             self.starts = [0] * len(self.samples)
                         else:
                             self.samples[slot:slot + 1] = [sample]
@@ -318,7 +324,7 @@ class Trial(Episode):
 
     def resume(self):
         if self.restoring:
-            checkpoint = 0 if self.contrast == "exchange" else self.point
+            checkpoint = 0 if self.shared_checkpoint else self.point
             if self.saved_states:
                 for side, state in self.saved_states[checkpoint].items():
                     self.rng[side].setstate(state)
@@ -417,9 +423,11 @@ def _collect(args):
     if recorded and ((args.stage not in ("battle", "draft") and contrast != "exchange") or followup is not None):
         raise ValueError("position targets require draft, exchange or battle trials without follow-ups")
     sites = getattr(args, "sites", 1)
-    uniform = getattr(args, "uniform_sites", False)
+    uniform = contrast == "draft_menu" or getattr(args, "uniform_sites", False)
     if args.stage == "mulligan" and ((sites > 1 and contrast != "exchange") or uniform or rate != 1):
         raise ValueError("use --contrast exchange for multiple swaps, sampled uniformly at the only mulligan")
+    if contrast == "draft_menu" and (sites != 1 or rate != 1):
+        raise ValueError("an entire draft offer requires one uniform site at full sampling rate")
     if sites < 1 or (sites > 1 and args.stage not in MULTI_SITE):
         raise ValueError("multiple checkpoints require opening, draft or battle trials")
 
@@ -507,7 +515,7 @@ def main():
     cli.add_argument("--uniform-sites", action="store_true",
                      help="sample eligible decisions uniformly across the selected phase of each game")
     cli.add_argument("--close-margin", type=float, help="compare distinct top moves within this logit gap")
-    cli.add_argument("--contrast", choices=CONTRASTS, help="compare exchanges, equipment targets, plays, reactions, ending or rerolling")
+    cli.add_argument("--contrast", choices=CONTRASTS, help="compare a complete draft offer, exchanges, targets, plays, reactions, ending or rerolling")
     cli.add_argument("--contrast-rate", type=float, default=1.,
                      help="probability to propose an alternative play or to test passing, ending or rerolling")
     cli.add_argument("--followup-margin", type=float, help="try an alternative next action on both battle lines")
