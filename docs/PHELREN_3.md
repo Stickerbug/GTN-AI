@@ -337,6 +337,23 @@ python -m gtn_ai.p3.export runs/responses.pt --opening runs/balanced.pt \
 
 每个对照文件可配一份后续局面记录，顺序一一对应。省略 `--positions` 时只用实际得分差。默认每种反制至少需要 64 次可辨认的对照，估计差值绝对值达到 0.009 才改选。来牌或候选反制受致盲隐藏、样本不足、没有放弃选项时沿用原策略。比较器在同一次推理中执行。旧权重和旧 ONNX 可继续使用。
 
+### 继续出牌还是结束回合
+
+锁定主动牌、装备和目标的排序，再学习何时结束。这样只需要比较原策略最偏好的主动动作和结束回合，出牌时不会改选另一张牌。没有结束选项时沿用原策略，包括被强制出牌的回合。反制窗口仍由原来的反制策略决定。
+
+```bash
+P='runs/draft.pt|runs/responses.pt'
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast end_turn --contrast-rate .42 \
+  --uniform-sites --sites 5 --policy-a "$P" --policy-b "$P" --record-positions \
+  --trials 2048 --seed 1310001 --output runs/turns.jsonl.gz
+python -m gtn_ai.p3.timing runs/turns.jsonl.gz --positions runs/turns.positions.gz \
+  --forecast-cache runs/forecasts --init runs/responses.pt --output runs/timed.pt
+```
+
+训练按「继续出牌的得分减去结束回合的得分」统一方向。收益估计使用当时的资源、双方威胁、原策略分差和候选动作。默认估计差值绝对值超过 0.05 且与原选择不同才改选。可用 `--threshold` 调整。指定多个对照文件时，每份轨迹独立估计局面价值。只用终局结果时省略 `--positions` 和 `--forecast-cache`。
+
+用生成原局的战斗权重作为 `--init`。如果主动排序更新，要从更新后的权重重新采样和拟合。评估时分别报告对不同对手的换座得分，另做只改一次和整局持续改选的对照。有些动作单次影响很小，重复多次却会改变整局节奏。
+
 ### 验证两步配合
 
 给 `trials` 或 `iterate` 的战斗采样增加 `--followup-margin 4`，对原打法和新打法各自再试一次同回合的后续选择。两条路线都按同一分差上限选择不同的备选动作。如果没有合适的下一步就沿用原结果。对手始终由原策略控制。每个种子至多四条路线，已执行的共同前缀只需要计算一次。恢复后核对局面、可选动作和原始选择，任何一处不符就丢弃整批。

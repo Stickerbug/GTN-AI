@@ -42,6 +42,11 @@ class Ranker(nn.Module):
         self.register_buffer("identity", nn.functional.pad(ids, (0, 1)))
         self.register_buffer("cross", cross.view(tactics.CONTEXT, tactics.MOVE))
 
+        self.timing = None
+        if "timing" in data:
+            from .timing import Timing
+            self.timing = Timing(data["timing"], len(self.labels))
+
         self.responses = None
         response = data.get("response")
         if response is not None:
@@ -74,6 +79,12 @@ class Ranker(nn.Module):
         return gain + ((context @ self.cross) * delta[..., :tactics.MOVE]).sum(-1)
 
     def _compare(self, logits, context, moves, kinds, groups, first, second, close):
+        scores = self._order(logits, context, moves, kinds, groups, first, second, close)
+        if self.timing is not None:
+            return self.timing(scores, moves, kinds, context, self)
+        return scores
+
+    def _order(self, logits, context, moves, kinds, groups, first, second, close):
         def take(index):
             return (moves.gather(1, index[..., None].expand(-1, -1, moves.shape[-1])),
                     kinds.gather(1, index))
@@ -138,6 +149,11 @@ class Ranker(nn.Module):
         ids = torch.tensor([g + [0] * (width - len(g)) for g in groups])
         first, second, close = self.finalists(logits, ids)
         active = close
+        if self.timing is not None:
+            stops = torch.tensor([next((i for i, a in enumerate(r["legal_actions"])
+                                       if a["kind"] == "end_turn"), -1)
+                                  if len(r["legal_actions"]) > 1 else -1 for r in rows])[:, None]
+            active = active | (stops >= 0)
         if self.wide_margin:
             active = active | ((logits.amax(-1, keepdim=True) - logits <= self.wide_margin)
                                & (ids != ids.gather(1, first)) & (ids != ids.gather(1, second))).any(1, keepdim=True)
@@ -150,6 +166,10 @@ class Ranker(nn.Module):
         needed = (slots == first) | ((slots == second) & close)
         if self.wide_margin:
             needed |= z.amax(-1, keepdim=True) - z <= self.wide_margin
+        if self.timing is not None:
+            # Even when no runner-up was close, include ending and its best alternative.
+            stop = stops[cases]
+            needed |= (slots == stop) | ((first == stop) & (slots == second))
         features, labels, contexts = [], [], []
         for i, flags in zip(cases.tolist(), needed.tolist(), strict=True):
             row = rows[i]
@@ -277,6 +297,8 @@ def main(argv=None):
     policy = load_policy(a.init, trainable=not refine)
     if refine and policy.ranker is None:
         p.error("--prior-weight requires a trained tactical comparison")
+    if refine and policy.ranker.timing is not None:
+        p.error("refine the tactical ranking before fitting end-turn timing")
     defaults = dict(margin=3.2, threshold=.01, wide_margin=0., gap_penalty=0.)
     for k, value in defaults.items():
         if getattr(a, k) is None:

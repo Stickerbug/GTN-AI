@@ -36,7 +36,7 @@ echo "Start $(date -Is) job=$SLURM_JOB_ID queue=$SLURM_JOB_PARTITION"
 echo "Visible devices HIP=${HIP_VISIBLE_DEVICES:-unset} ROCR=${ROCR_VISIBLE_DEVICES:-unset} CUDA=${CUDA_VISIBLE_DEVICES:-unset}"
 sha256sum --quiet -c SHA256SUMS
 if [[ -f gtn-server ]]; then
-    stage=${2:?supply opening, draft, decks, battle, positions, refine or response}
+    stage=${2:?supply opening, draft, decks, battle, positions, refine, response or timing}
     seed=${3:?supply the first unused seed}
     count=${4:?supply the number of original games}
     [[ $seed =~ ^[0-9]+$ && $count =~ ^[1-9][0-9]*$ ]]
@@ -64,7 +64,7 @@ if [[ -f gtn-server ]]; then
             rollout=(--sites 5 --close-margin 3 --record-positions)
             fit=(--positions "$job/trials.positions.gz" --position-weight .65 --preference-weight 5 --epochs 4 --lr .0006)
             outputs+=(trials.positions.gz) ;;
-        refine|response)
+        refine|response|timing)
             init=battle.pt
             rollout=(--sites 5 --record-positions)
             fit=(--positions "$job/trials.positions.gz")
@@ -73,6 +73,10 @@ if [[ -f gtn-server ]]; then
                 trainer=rank
                 rollout+=(--close-margin 5.5)
                 fit+=(--prior-weight .65 --ridge 480 --threshold .012)
+            elif [[ $stage == timing ]]; then
+                trainer=timing
+                rollout+=(--uniform-sites --contrast end_turn --contrast-rate .42)
+                fit+=(--forecast-cache "$job/estimates")
             else
                 trainer=guard
                 rollout+=(--contrast response)
@@ -107,14 +111,18 @@ from p3.model import StagedPolicy, load_policy
 trainer, mode, stage, seed, count, refit, job = sys.argv[1:]
 battle = load_policy("battle.pt")
 if stage == "battle" and bool(battle.tactics) != (trainer != "improve"):
-    raise SystemExit("Use refine or response for tactical weights, battle or positions for plain weights.")
+    raise SystemExit("Use refine, response or timing for tactical weights, battle or positions for plain weights.")
+if mode in ("refine", "timing") and battle.ranker.timing is not None:
+    raise SystemExit("Refine and timing require the tactical policy before end-turn adjustment.")
 if refit:
     model = StagedPolicy(load_policy("opening.pt"), battle)
     info = json.loads((Path(job) / "trials.json").read_bytes())
     expected = dict(seed=int(seed), next_seed=int(seed) + int(count), stage=stage, fingerprint=model.fingerprint,
-                    sites={"opening": 1, "draft": 4, "battle": 4}.get(mode, 5), contrast_rate=1.,
-                    policies=["greedy:" + model.digest] * 2, contrast="response" if mode == "response" else None,
-                    record_positions=mode in ("decks", "positions", "refine", "response"), align_draft=mode == "decks",
+                    sites={"opening": 1, "draft": 4, "battle": 4}.get(mode, 5), uniform_sites=mode == "timing",
+                    contrast_rate=.42 if mode == "timing" else 1.,
+                    policies=["greedy:" + model.digest] * 2,
+                    contrast={"timing": "end_turn", "response": "response"}.get(mode),
+                    record_positions=mode in ("decks", "positions", "refine", "response", "timing"), align_draft=mode == "decks",
                     followup_margin=4 if mode == "battle" else None,
                     close_margin={"battle": 2.5, "positions": 3, "refine": 5.5}.get(mode))
     for key, value in expected.items():
@@ -140,6 +148,9 @@ PY
     "$py" -m "p3.$trainer" "$job/trials.jsonl.gz" --init "$init" --device cuda \
         --output "$job/candidate.pt" "${fit[@]}" | tee "$job/training.json"
     cd "$job"
+    if [[ $trainer == timing ]]; then
+        sha256sum estimates/*.npz | tee ESTIMATES.sha256
+    fi
     sha256sum "${outputs[@]}" training.json candidate.pt | tee SHA256SUMS
     echo "Finish $(date -Is)"
     exit 0
