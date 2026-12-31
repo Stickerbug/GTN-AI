@@ -71,8 +71,8 @@ class Trial(Episode):
         self.random_states = {i: self.rng[i].getstate() for i in random_seats}
         self.saved_states = []
         self.probe = random.Random(f"intervention/{phase}/{seed}")
-        if uniform_sites and phase != "battle":
-            raise ValueError("uniform sites require a battle trial")
+        if uniform_sites and phase not in MULTI_SITE:
+            raise ValueError("uniform sites require opening, draft or battle trials")
         # Drawing a replacement must not change which later moves are proposed.
         self.reservoir = random.Random(f"sites/{seed}") if uniform_sites else None
         self.eligible = 0
@@ -118,7 +118,7 @@ class Trial(Episode):
         if self.contrast:
             return self.contrast_action(row["legal_actions"], index, logits)
         # Choose positions without looking at any later menus or outcomes.
-        if self.phase == "draft":
+        if self.phase == "draft" and self.reservoir is None:
             if self.draft_points is None:
                 me = row["observation"]["self"]
                 # A reroll consumes a decision but does not advance the pick.
@@ -208,7 +208,7 @@ class Trial(Episode):
                 self.timeline.append(snapshot(row["observation"]))
         if self.random_states and self.point is None and not row["observation"]["round"]:
             if slot is not None:
-                self.saved_states.append(self.random_states.copy())
+                self.saved_states[slot:slot + 1] = [self.random_states.copy()]
             actor = self.side(row)
             if actor in self.random_states:
                 self.random_states[actor] = self.rng[actor].getstate()
@@ -464,7 +464,7 @@ def main():
     cli.add_argument("--stage", choices=STAGES, required=True)
     cli.add_argument("--sites", type=int, default=1, help="maximum interventions sharing an original game")
     cli.add_argument("--uniform-sites", action="store_true",
-                     help="sample eligible battle decisions uniformly over each complete original game")
+                     help="sample eligible decisions uniformly across the selected phase of each game")
     cli.add_argument("--close-margin", type=float, help="compare distinct top moves within this logit gap")
     cli.add_argument("--contrast", choices=CONTRASTS, help="compare reacting, ending a turn or rerolling with its alternative")
     cli.add_argument("--contrast-rate", type=float, default=1.,

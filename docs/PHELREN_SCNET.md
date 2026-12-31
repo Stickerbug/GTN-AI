@@ -42,6 +42,7 @@ python -m gtn_ai.p3.bundle --cache runs/open \
 | `opening` | 开局事件 | 1 |
 | `draft` | 只改选牌，保留原有重抽决策 | 4 |
 | `decks` | 按席位和选牌顺序对齐随机数，结合实际发牌估计牌组价值，学习选牌和重抽 | 5 |
+| `shortlist` | 组牌时均匀抽取分差不超过 6 的决策，比较首选和次选 | 5 |
 | `battle` | 出牌并比较第二步 | 4 |
 | `positions` | 对比分数接近的动作，用后续局面辅助估值 | 5 |
 | `refine` | 在当前战术判断上继续学习主动出牌，保留已有反制策略 | 5 |
@@ -58,7 +59,7 @@ job=$(sbatch --hold --parsable train.sbatch "$PWD/releases/$digest" opening 4000
 
 每个 CPU 进程各跑一个 Rust 模拟器。训练侧能看见对手手牌和牌堆，陪练只用公开信息。模拟完成后，用一张卡更新候选权重。结果目录同时保存 `trials.jsonl.gz`、`trials.json`、`training.json`。保留这些文件即可在本地重新训练或和其他陪练样本合并。独立评估时固定另一段权重，给受训的开局和战斗分别搭配 `--fixed-battle`、`--fixed-opening`。
 
-模拟完成后先写入 `ROLLOUTS.sha256`，即使训练中断，也可先用 `sha256sum -c ROLLOUTS.sha256` 验证模拟数据并带回本地。`positions`、`decks`、`refine`、`response`、`timing` 还要取回配套的 `trials.positions.gz`。重用 `timing` 的局面预测还需 `estimates/` 和对应的 `ESTIMATES.sha256`。完成训练的作业另有 `SHA256SUMS`，它同时覆盖数据、训练摘要与模型。五分钟作业先用小批量估算耗时，不能用排队时间推算可用卡时。
+模拟完成后先写入 `ROLLOUTS.sha256`，即使训练中断，也可先用 `sha256sum -c ROLLOUTS.sha256` 验证模拟数据并带回本地。`positions`、`decks`、`shortlist`、`refine`、`response`、`timing` 还要取回配套的 `trials.positions.gz`。重用 `timing` 的局面预测还需 `estimates/` 和对应的 `ESTIMATES.sha256`。完成训练的作业另有 `SHA256SUMS`，它同时覆盖数据、训练摘要与模型。五分钟作业先用小批量估算耗时，不能用排队时间推算可用卡时。
 
 开局、组牌和基础战斗训练会先用当前设备执行一次带权嵌入和优化器更新，检查节点上的算子是否可用。预检使用独立模型。若模拟已经完成，后面的训练因节点问题中断，可在原模式、种子和局数后追加原作业编号，直接复用模拟数据。
 

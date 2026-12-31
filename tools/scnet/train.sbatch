@@ -36,7 +36,7 @@ echo "Start $(date -Is) job=$SLURM_JOB_ID queue=$SLURM_JOB_PARTITION"
 echo "Visible devices HIP=${HIP_VISIBLE_DEVICES:-unset} ROCR=${ROCR_VISIBLE_DEVICES:-unset} CUDA=${CUDA_VISIBLE_DEVICES:-unset}"
 sha256sum --quiet -c SHA256SUMS
 if [[ -f gtn-server ]]; then
-    stage=${2:?supply opening, draft, decks, battle, positions, refine, response or timing}
+    stage=${2:?supply opening, draft, decks, shortlist, battle, positions, refine, response or timing}
     seed=${3:?supply the first unused seed}
     count=${4:?supply the number of original games}
     [[ $seed =~ ^[0-9]+$ && $count =~ ^[1-9][0-9]*$ ]]
@@ -49,9 +49,12 @@ if [[ -f gtn-server ]]; then
     case "$stage" in
         opening) fit=(--context --caution .55) ;;
         draft) rollout=(--sites 4); fit=(--draft-targets cards --ridge 96 --caution .75) ;;
-        decks)
+        decks|shortlist)
             stage=draft
             rollout=(--sites 5 --align-draft --record-positions)
+            if [[ $2 == shortlist ]]; then
+                rollout+=(--uniform-sites --close-margin 6)
+            fi
             fit=(--positions "$job/trials.positions.gz" --position-weight .72 --draft-targets budget --ridge 96 --caution .75)
             outputs+=(trials.positions.gz) ;;
         battle)
@@ -118,13 +121,14 @@ if refit:
     model = StagedPolicy(load_policy("opening.pt"), battle)
     info = json.loads((Path(job) / "trials.json").read_bytes())
     expected = dict(seed=int(seed), next_seed=int(seed) + int(count), stage=stage, fingerprint=model.fingerprint,
-                    sites={"opening": 1, "draft": 4, "battle": 4}.get(mode, 5), uniform_sites=mode == "timing",
+                    sites={"opening": 1, "draft": 4, "battle": 4}.get(mode, 5), uniform_sites=mode in ("timing", "shortlist"),
                     contrast_rate=.42 if mode == "timing" else 1.,
                     policies=["greedy:" + model.digest] * 2,
                     contrast={"timing": "end_turn", "response": "response"}.get(mode),
-                    record_positions=mode in ("decks", "positions", "refine", "response", "timing"), align_draft=mode == "decks",
+                    record_positions=mode in ("decks", "shortlist", "positions", "refine", "response", "timing"),
+                    align_draft=mode in ("decks", "shortlist"),
                     followup_margin=4 if mode == "battle" else None,
-                    close_margin={"battle": 2.5, "positions": 3, "refine": 5.5}.get(mode))
+                    close_margin={"battle": 2.5, "positions": 3, "refine": 5.5, "shortlist": 6}.get(mode))
     for key, value in expected.items():
         if info.get(key, False if isinstance(value, bool) else None) != value:
             raise SystemExit(f"Source job {refit} has incompatible {key}")
