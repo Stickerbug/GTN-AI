@@ -180,6 +180,8 @@ python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --candidate runs/draft
 
 给 `--stage draft` 加 `--contrast draft_menu --align-draft`，每局均匀抽取一次选牌。从同一个检查点逐一试完可选卡牌和合法重抽，其余决策仍由原策略完成。这个模式只用一个检查点，`--sites` 保持默认值 1。输出中的 `compared` 统计其他选择的条数。计算策略提升时，每局只使用新策略选中那条分支相对于原选择的差值，不能将同一局的多个候选视为独立对局。
 
+给 `--stage opening` 加 `--contrast opening_menu --align-draft`，可以用同一方法比较一次开局事件菜单里的全部合法选项，包括刷新。多次刷新时均匀抽取一次菜单，保留 `--sites 1` 和完整采样率。
+
 同一局中，开局事件与选牌共享重抽机会。要估计用掉一次机会的代价，给 `--stage opening` 加上 `--contrast reroll_opening_event --align-draft --sites 3`。双方刷新事件时各用独立的随机序列，后续组牌和发牌也配对。两条路线中对手仍可根据公开的事件改变选牌。只有手里还有刷新机会时才做对照。重复出现的选择都计入各自的原局。
 
 也可以给 `trials` 指定 `--proposer runs/alternative.pt`，在另一个同规则全视野模型有不同意见时，比较这两个选择。同批对局只在 A 的待比较决策处一起征求建议，恢复存点或续打分支时不再询问。两条路线做出这个选择之后都继续使用原策略。不能同时指定 `--contrast` 或 `--close-margin`。
@@ -194,7 +196,9 @@ python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --candidate runs/draft
 
 每条记录的 `eligible_sites` 是该原局符合条件的位置总数。估计每个候选位置的平均收益时，按该数除以本局实际抽取数加权。只比较每局的平均变化时，先在局内取平均。两种统计都需要把来自同一原局的分支放在一起。
 
-`--trials` 仍指不同开局种子数。`sampled_games` 是至少采到一个位置的原局数，`compared` 为实际比较的位置数。含两步分支时，完整局数等于原局数加上 `compared` 和 `followups`。同一局所有位置一起写入一行，共享一次原局成绩。它们不是独立战绩，验证时必须按种子分组，晋级只看独立换座复测。
+`--trials` 仍指不同开局种子数。`sampled_games` 是至少采到一个位置的原局数，`compared` 为实际比较的位置数。没有额外对手续打时，完整局数等于未跳过的原局数加上 `compared` 和 `followups`。同一局所有位置一起写入一行，共享一次原局成绩。它们不是独立战绩，验证时必须按种子分组，晋级只看独立换座复测。
+
+用 `trials --stage draft --require-event vanilla:magic_acceleration` 只收集 A 实际选了魔力加速的组牌样本。`--require-event` 可重复，匹配其中任一事件，适用于事件选择之后的阶段。`--skip-empty` 可在战斗开始时结束未采到任何战前选择的原局。两项都需要支持 `discard` 的离线引擎。报告分别用 `skipped_event` 和 `skipped_empty` 记录跳过的开局，缺省为零。这些开局不产生胜负或局面记录。筛选后的数据只回答该条件下的问题，评测仍要用未筛选的换座对局。
 
 `iterate` 默认在估计收益时使用旧模型的局面特征。组牌可以试 `--no-context --ridge 96 --caution 0.4`，仅依据动作特征估计两项选择的收益差。部署时网络仍然读取完整局面。`--ridge` 越大，越抑制少量记录造成的极端估计。`--caution` 越大，改选需要的证据越强。单独调用 `improve` 时默认关闭 `--context`。
 

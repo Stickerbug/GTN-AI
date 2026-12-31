@@ -18,8 +18,10 @@ from .positions import lineup, snapshot
 
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
 MULTI_SITE = ("opening", "draft", "battle", "mulligan")
+WHOLE_MENU = ("opening_menu", "draft_menu")
 CONTRASTS = {"exchange": "mulligan", "sequence": "battle", "response": "battle", "end_turn": "battle",
-             "equipment": "battle", "draft_menu": "draft", "draft_reroll": "draft", "reroll_opening_event": "opening"}
+             "equipment": "battle", "opening_menu": "opening", "draft_menu": "draft",
+             "draft_reroll": "draft", "reroll_opening_event": "opening"}
 DRAFT_TARGETS = ("all", "cards", "tested", "budget")
 
 
@@ -61,7 +63,7 @@ class Trial(Episode):
         super().__init__(seed, seed % 2)
         self.phase, self.emit, self.margin = phase, emit, margin
         self.contrast, self.rate = contrast, rate
-        self.shared_checkpoint = contrast in ("exchange", "draft_menu")
+        self.shared_checkpoint = contrast == "exchange" or contrast in WHOLE_MENU
         self.positions = positions
         self.proposer = proposer
         self.suggestion = None
@@ -126,7 +128,7 @@ class Trial(Episode):
             offers = neighbors(row, index)
             self.variants = self.probe.sample(offers, min(self.sites, len(offers)))
             return self.variants[0] if self.variants else None
-        if self.contrast == "draft_menu":
+        if self.contrast in WHOLE_MENU:
             # One uniformly sampled offer, every alternative from the same
             # checkpoint. A reroll is a legal choice on equal footing.
             self.variants = [i for i in range(len(row["legal_actions"])) if i != index]
@@ -371,14 +373,15 @@ def collect(args):
         archive = Path(work) / "all.gz"
         # Concatenated gzip members need no decoding or re-encoding. Publish
         # only if every process finished with the requested policies and rules.
+        identity = ("policies", "fingerprint", "proposer", "continuation", "require_event", "skip_empty")
         with archive.open("xb") as out:
             for part, report in zip(shards, reports, strict=True):
-                if (any(report.get(k) != merged.get(k) for k in ("policies", "fingerprint", "proposer", "continuation"))
+                if (any(report.get(k) != merged.get(k) for k in identity)
                         or report["seed"] != part.seed or report["next_seed"] != part.seed + part.trials):
                     raise ValueError("inconsistent trial shards")
                 for k in ("sampled_games", "compared", "changed_result", "followups",
                           "changed_followup", "games", "decisions", "original_only", "rival_only",
-                          "same_direction", "opposite", "eligible_sites"):
+                          "same_direction", "opposite", "eligible_sites", "skipped_event", "skipped_empty"):
                     if k in report:
                         counts[k] += report[k]
                 with part.output.open("rb") as source:
@@ -394,6 +397,31 @@ def collect(args):
 
 def _collect(args):
     counts = Counter()
+    events = frozenset(getattr(args, "require_event", ()) or ())
+    empty = getattr(args, "skip_empty", False)
+    if events and (args.stage == "opening" or "" in events):
+        raise ValueError("filter by selected opening event only after event selection")
+    if empty and args.stage == "battle":
+        raise ValueError("cannot skip unfinished battle trials")
+
+    def discard(ep, row):
+        # Never censor a sampled site or choose by a later result. The filter
+        # only reads the actor's selected event, before any intervention.
+        if ep.samples:
+            return False
+        obs = row["observation"]
+        if events and ep.side(row) == 0:
+            event = (obs["self"].get("opening_event") or {}).get("id")
+            if obs["round"]:
+                event = obs["opening_events"][row["seat"]]
+            if event is not None and event not in events:
+                counts["skipped_event"] += 1
+                return True
+        if empty and obs["round"]:
+            counts["skipped_empty"] += 1
+            return True
+        return False
+
     margin = getattr(args, "close_margin", None)
     followup = getattr(args, "followup_margin", None)
     if any(x is not None and not 0 < x < math.inf for x in (margin, followup)):
@@ -424,11 +452,11 @@ def _collect(args):
     if recorded and ((args.stage not in ("battle", "draft") and contrast != "exchange") or followup is not None):
         raise ValueError("position targets require draft, exchange or battle trials without follow-ups")
     sites = getattr(args, "sites", 1)
-    uniform = contrast == "draft_menu" or getattr(args, "uniform_sites", False)
+    uniform = contrast in WHOLE_MENU or getattr(args, "uniform_sites", False)
     if args.stage == "mulligan" and ((sites > 1 and contrast != "exchange") or uniform or rate != 1):
         raise ValueError("use --contrast exchange for multiple swaps, sampled uniformly at the only mulligan")
-    if contrast == "draft_menu" and (sites != 1 or rate != 1):
-        raise ValueError("an entire draft offer requires one uniform site at full sampling rate")
+    if contrast in WHOLE_MENU and (sites != 1 or rate != 1):
+        raise ValueError("an entire offer requires one uniform site at full sampling rate")
     if sites < 1 or (sites > 1 and args.stage not in MULTI_SITE):
         raise ValueError("multiple checkpoints require opening, draft or battle trials")
 
@@ -478,16 +506,22 @@ def _collect(args):
             jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate, positions,
                           proposer, bool(continuation), random_seats, uniform_sites=uniform)
                     for seed in range(args.seed, args.seed + args.trials))
-            report = run(cfg, jobs=jobs, continuation=continuation, prepare=propose if proposer is not None else None)
+            report = run(cfg, jobs=jobs, continuation=continuation, prepare=propose if proposer is not None else None,
+                         discard=discard if events or empty else None)
         if continuation:
             counts["continuation"] = report["continuation"]
-        expected = args.trials + counts["compared"] + counts["followups"]
+        kept = args.trials - counts["skipped_event"] - counts["skipped_empty"]
+        expected = kept + counts["compared"] + counts["followups"]
         if continuation:
             controls = counts["compared"] if args.stage == "battle" else counts["sampled_games"]
             expected += controls + counts["compared"]
         if report["errors"] or report["games"] != expected:
             raise RuntimeError(f"discard incomplete trials: {report['errors'][:3]}")
         publish(archive, args)
+    if events:
+        counts["require_event"] = sorted(events)
+    if empty:
+        counts["skip_empty"] = True
     if recorded:
         counts["record_positions"] = True
     if getattr(args, "align_draft", False):
@@ -512,6 +546,10 @@ def main():
     cli.add_argument("--trials", type=int, required=True)
     cli.add_argument("--processes", type=int, default=1, help="independent CPU collectors, 1 to 64")
     cli.add_argument("--stage", choices=STAGES, required=True)
+    cli.add_argument("--require-event", action="append", metavar="ID",
+                     help="keep starts where A selected one of these events, repeatable after opening")
+    cli.add_argument("--skip-empty", action="store_true",
+                     help="discard starts with no sampled pre-battle decisions when combat begins")
     cli.add_argument("--sites", type=int, default=1, help="maximum interventions sharing an original game")
     cli.add_argument("--uniform-sites", action="store_true",
                      help="sample eligible decisions uniformly across the selected phase of each game")

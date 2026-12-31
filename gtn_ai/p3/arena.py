@@ -68,7 +68,7 @@ def unpack_piles(rows, cards):
 @contextmanager
 def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
            *, require_full=False, checkpoint=False, phase_views=False, align_draft=False, align_events=False,
-           fixed_draft=False, opponent_draft=False, compact=False, models_only=False, finish=False):
+           fixed_draft=False, opponent_draft=False, compact=False, models_only=False, finish=False, discard=False):
     # Do not pass database paths, service configuration, or signing secrets.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
     env.update(GTN_INSTANCE="dev", TOKIO_WORKER_THREADS="1")
@@ -93,6 +93,8 @@ def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Pa
                 raise ValueError("this engine lacks the Phelren opponent view")
             if finish and not info.get("finish_view"):
                 raise ValueError("this lab engine lacks full-view finish search")
+            if discard and not info.get("discard"):
+                raise ValueError("this lab engine cannot discard unneeded trial starts")
             if phase_views and not info.get("opening_view"):
                 raise ValueError("this lab engine lacks separate round-zero views")
             if align_draft and not info.get("align_draft"):
@@ -259,11 +261,13 @@ def parallel(args, fixed, workers):
     return scores, counts, ids, fp, decisions, []
 
 
-def run(args, *, jobs=None, continuation=None, prepare=None):
+def run(args, *, jobs=None, continuation=None, prepare=None, discard=None):
     start = time.monotonic()
     n = args.games or args.pairs
     reference = getattr(args, "reference_a", None)
     mirror = getattr(args, "share_seats", False)
+    if discard is not None and jobs is None:
+        raise ValueError("cannot discard games in match evaluations")
     if mirror and (reference or args.view == "a" or getattr(args, "opening_view", None) == "a"
                    or getattr(args, "finish", "none") == "a" or getattr(args, "opponent_drafts", None) is not None):
         raise ValueError("shared seats require the same visibility, finish settings and draft setup for both seats")
@@ -303,7 +307,7 @@ def run(args, *, jobs=None, continuation=None, prepare=None):
     if workers > 1 and n > 1:
         batch = parallel(args, fixed, min(workers, n))
     else:
-        batch = _play(args, fixed, jobs, continuation, prepare)
+        batch = _play(args, fixed, jobs, continuation, prepare, discard)
     scores, counts, identities, fingerprint, decisions, errors = batch
     view = args.view
     opening = getattr(args, "opening_view", None)
@@ -342,7 +346,7 @@ def run(args, *, jobs=None, continuation=None, prepare=None):
     return result
 
 
-def _play(args, fixed, jobs=None, continuation=None, prepare=None):
+def _play(args, fixed, jobs=None, continuation=None, prepare=None, discard=None):
     n = args.games or args.pairs
     align = getattr(args, "align_draft", False)
     align_events = align and getattr(args, "stage", None) == "opening"
@@ -427,7 +431,8 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
                                                   align_draft=align,
                                                   align_events=align_events, fixed_draft=path is not None,
                                                   opponent_draft=opponent is not None, compact=True,
-                                                  models_only=models_only, finish=finish != "none"))
+                                                  models_only=models_only, finish=finish != "none",
+                                                  discard=discard is not None))
             if workers and fp != fingerprint:
                 raise ValueError("inconsistent game versions")
             fingerprint = fp
@@ -485,6 +490,7 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
         stream = None
         if args.output:
             stream = stack.enter_context(gzip.open(args.output, "xt", encoding="utf-8", compresslevel=2))
+        dropping = set()
         while any(ep is not None for ep in episodes):
             for w, proc in enumerate(workers):
                 proc.stdin.write(json.dumps(commands[w::len(workers)]).encode() + b"\n")
@@ -503,8 +509,12 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
                 ep = episodes[i]
                 if ep is None:
                     continue
-                if "error" in row or "winner" in row:
-                    if "error" in row:
+                if "error" in row or "winner" in row or (discard is not None and i in dropping):
+                    if i in dropping:
+                        if row != {"discarded": True}:
+                            raise RuntimeError("missing discard acknowledgement")
+                        dropping.remove(i)
+                    elif "error" in row:
                         errors.append(dict(seed=ep.seed, side=ep.swapped, error=row["error"]))
                     else:
                         score = ep.finish(row["winner"], stream)
@@ -528,6 +538,10 @@ def _play(args, fixed, jobs=None, continuation=None, prepare=None):
                     episodes[i] = next(jobs, None)
                     if episodes[i]:
                         commands[i] = begin(episodes[i])
+                    continue
+                if discard is not None and discard(ep, row):
+                    commands[i] = {"discard": True}
+                    dropping.add(i)
                     continue
                 decisions += 1
                 side = ep.side(row)
