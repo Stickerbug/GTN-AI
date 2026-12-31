@@ -49,7 +49,15 @@ def redraw(player, *, review=True):
         yield ("picked", name), count / (4 if review else 3)
 
 
-def terms(row):
+def first_mana(player, action):
+    """Does this pick introduce a mana cost to the visible deck?"""
+    if action["kind"] != "draft_pick":
+        return False
+    option = player["draft_options"][action["payload"]["candidate_slot"]]
+    return (option.get("cost_m") or 0) > 0 and not any(c.get("cost_m") for c in player["draft_picks"])
+
+
+def terms(row, *, mana=False):
     """Return one sparse row per legal action in original menu order."""
     a, b = (row["observation"][k] for k in ("self", "opponent"))
     seen = b.get("draft_picks", ())
@@ -62,7 +70,8 @@ def terms(row):
     setup = a["opening_event"]["id"]
     response = (b.get("opening_event") or {}).get("id")
 
-    def card(key):
+    def card(action):
+        key = action["payload"]["def_id"]
         n = mine[key]
         yield ("id", key), 1.
         yield ("mine", key), min(n, 2)
@@ -72,6 +81,8 @@ def terms(row):
         yield ("time", key), .85 * progress
         yield ("swap", key), .4 * (a["rerolls"] / 3 - .5)
         yield ("event", key, setup), .35
+        if mana and first_mana(a, action):
+            yield ("first_mana", key, setup), .35
         yield ("foe", key, response), .2
         for i, value in enumerate(axes):
             yield ("axis", key, i), value
@@ -87,14 +98,14 @@ def terms(row):
             elif key != other:
                 yield ("counter", other, key), -value
 
-    return progress, [redraw(a) if x["kind"] == "draft_reroll" else card(x["payload"]["def_id"])
+    return progress, [redraw(a) if x["kind"] == "draft_reroll" else card(x)
                       for x in row["legal_actions"]]
 
 
 def fill(row, labels, output):
     if row["legal_actions"][0]["kind"] != "draft_pick":
         return
-    progress, actions = terms(row)
+    progress, actions = terms(row, mana=True)
     buf = memoryview(output)
     for slot, items in enumerate(actions):
         buf[slot, 0] = 1.

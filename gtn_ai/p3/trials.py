@@ -20,7 +20,7 @@ STAGES = ("opening", "draft", "mulligan", "edit", "battle")
 MULTI_SITE = ("opening", "draft", "battle", "mulligan")
 WHOLE_MENU = ("opening_menu", "draft_menu")
 CONTRASTS = {"exchange": "mulligan", "sequence": "battle", "response": "battle", "end_turn": "battle",
-             "equipment": "battle", "opening_menu": "opening", "draft_menu": "draft",
+             "equipment": "battle", "opening_menu": "opening", "draft_menu": "draft", "first_mana": "draft",
              "draft_reroll": "draft", "reroll_opening_event": "opening"}
 DRAFT_TARGETS = ("all", "cards", "tested", "budget")
 
@@ -133,6 +133,17 @@ class Trial(Episode):
             # checkpoint. A reroll is a legal choice on equal footing.
             self.variants = [i for i in range(len(row["legal_actions"])) if i != index]
             return self.variants[0] if self.variants else None
+        if self.contrast == "first_mana":
+            from .composition import first_mana
+            if logits is None:
+                raise ValueError("first-mana comparisons require policy scores")
+            if self.rate < 1 and self.probe.random() >= self.rate:
+                return None
+            paid = [first_mana(row["observation"]["self"], a) for a in row["legal_actions"]]
+            # Redrawing is one way to decline the offer. Preserve the policy's
+            # own ranking on each side of the comparison.
+            pool = [i for i, v in enumerate(paid) if v != paid[index]]
+            return pool[greedy_index([logits[i] for i in pool])] if pool else None
         if self.contrast == "equipment":
             if (row["observation"].get("pending") or {}).get("choice_type") != "choose_equipment":
                 return None

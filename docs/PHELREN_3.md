@@ -297,6 +297,16 @@ python -m gtn_ai.p3.draft_rank runs/trials.jsonl.gz --estimates runs/gains.jsonl
 
 想只更新单张牌的价值和双方已有的同名牌数量对它的影响，可在上面的训练命令末尾加 `--card-update`。保留 `--prior-weight 1`，已有的卡牌组合、费用曲线、开局事件、重抽等参数不变。新分数仍可能改变最终重抽决定。
 
+如果一次选牌会引入整副牌的第一笔 M 费用，可以单独测量它的价值。给 `trials --stage draft` 加 `--contrast first_mana --uniform-sites --align-draft`，比较模型最偏好的耗 M 选项和不耗 M 选项。允许重抽时，重抽也算本次不拿耗 M 牌。只在这两种选择都存在且已经拿到的牌都不耗 M 时采样。需要集中采某种事件时可加 `--require-event`。
+
+```bash
+python -m gtn_ai.p3.draft_rank runs/mana.jsonl.gz --outcomes \
+  --init runs/opening.pt --output runs/opening-mana.pt \
+  --prior-weight 1 --first-mana-update --ridge 12
+```
+
+`--outcomes` 直接用两条路线的终局分差，无需预测文件。`--first-mana-update` 只拟合开局事件和首张耗 M 牌的组合，各张牌的收益可正可负。此模式默认沿用原模型的组牌阈值，可通过 `--threshold` 指定其他值。导出后需配套使用能读取 `first_mana` 特征的推理代码。
+
 默认保留小数特征。`--coarse-update` 用于复现较保守的试验，按原模型的完整特征计算尚未解释的收益，再仅用特征差值的整数部分拟合这个余量。该选项对推理和已有参数没有取整操作。
 
 用独立种子换座验证改动。只试过原选择和次选项的数据无法说明改选第三项的收益。不要将这种单步结果当成整局提升。
