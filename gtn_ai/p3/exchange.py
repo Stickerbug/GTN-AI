@@ -1,12 +1,13 @@
 """Choose cards to exchange using single-card interventions from the same deal."""
 from __future__ import annotations
 
+from copy import copy
 from itertools import groupby, islice
 
 import torch
 from torch import nn
 
-from . import mulligan
+from . import comparison, mulligan
 from .features import greedy_index
 from .mulligan import FACE, SETUP
 from .rank import Ranker
@@ -66,7 +67,9 @@ class Exchange(nn.Module):
         self.register_buffer("weight", w)
 
     def forward(self, scores, offers, cards, setup):
-        x, sign, neighbor, flip = factors(scores, offers, cards, setup)
+        return self.adjust(scores, *factors(scores, offers, cards, setup))
+
+    def adjust(self, scores, x, sign, neighbor, flip):
         switch = (sign * (x @ self.weight) > self.threshold) & (neighbor.sum(0) == 1)
         # Only accept a legal set. An incomplete menu cannot invent new combinations.
         match = ((flip > 0) == switch).all(-1) & switch.any()
@@ -99,9 +102,14 @@ def training(policy, path, *, positions=False):
     from .improve import read_trials
     from .positions import snapshot
 
-    if policy.composer is None or policy.composer.exchange is not None:
-        raise ValueError("start from an opening policy with draft comparisons only")
-    labels = {}
+    if policy.composer is None:
+        raise ValueError("start from an opening policy with draft comparisons")
+    # A refresh is trained on the deployed choices, but the replacement
+    # sees the raw policy at inference. Never use a forced logit as a prior.
+    current = policy.composer.exchange
+    labels = current.labels.copy() if current is not None else {}
+    policy = copy(policy)
+    policy.composer = None
     stream = read_trials([path], policy, one_step=True)
     deals = (list(g) for _, g in groupby(stream, key=lambda r: r["seed"]))
     rows, features = [], []
@@ -114,6 +122,13 @@ def training(policy, path, *, positions=False):
             me = row["observation"]["self"]
             for c in [*me["hand"], *(d["card"] for d in me.get("deck", ()))]:
                 labels.setdefault(c["def_id"], len(labels))
+            raw = torch.tensor(logits)
+            offers, cards, setup = tensors(row, labels)
+            x, sign, neighbor, flip = factors(raw, offers, cards, setup)
+            if current is not None:
+                # Newly observed identities extend only the trailing columns.
+                prior_x = x[:, :current.weight.numel()]
+                logits = current.adjust(raw, prior_x, sign, neighbor, flip).tolist()
             original = greedy_index(logits)
             offered = mulligan.neighbors(row, original)
             choices = [r["other"] for r in samples]
@@ -121,11 +136,11 @@ def training(policy, path, *, positions=False):
                     or any(r["original"] != original or r["legal_actions"] != row["legal_actions"]
                            or r["observation"] != row["observation"] for r in samples)):
                 raise ValueError("non-adjacent or mismatched opening comparison")
-            x, sign, _, flip = factors(torch.tensor(logits), *tensors(row, labels))
-            slots = flip[choices].argmax(1)
-            features.append(x[slots] * sign[slots, None])
+            # Orient the raw-context estimate by the slot actually flipped
+            # from the current hand, including moves undoing an earlier swap.
+            features.append((offers[choices] - offers[original]) @ x)
             for r in samples:
-                record = {k: r[k] for k in ("seed", "original", "other", "control", "treatment")}
+                record = comparison.paired_result(r)
                 record["weight"] = len(offered) / len(samples)
                 if positions:
                     record["snapshot"] = snapshot(row["observation"], mulligan=True)
@@ -140,6 +155,13 @@ def training(policy, path, *, positions=False):
     return rows, list(labels), matrix
 
 
+def prior(policy, keys):
+    exchange = policy.composer.exchange
+    if exchange is None or keys[:len(exchange.labels)] != list(exchange.labels):
+        raise ValueError("a prior requires the current exchange policy and matching labels")
+    return nn.functional.pad(exchange.weight.double(), (0, len(keys) - len(exchange.labels)))
+
+
 def configure(policy, keys, weights, threshold):
     from .draft_rank import DraftRanker
 
@@ -150,5 +172,4 @@ def configure(policy, keys, weights, threshold):
 
 
 if __name__ == "__main__":
-    from .comparison import train
-    train(__doc__, "exchange", training, configure, ridge=350., threshold=.012)
+    comparison.train(__doc__, "exchange", training, configure, ridge=350., threshold=.012, prior=prior)

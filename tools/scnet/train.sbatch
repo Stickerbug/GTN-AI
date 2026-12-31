@@ -40,7 +40,7 @@ echo "Start $(date -Is) job=$SLURM_JOB_ID queue=$SLURM_JOB_PARTITION"
 echo "Visible devices HIP=${HIP_VISIBLE_DEVICES:-unset} ROCR=${ROCR_VISIBLE_DEVICES:-unset} CUDA=${CUDA_VISIBLE_DEVICES:-unset}"
 sha256sum --quiet -c SHA256SUMS
 if [[ -f gtn-server ]]; then
-    stage=${2:?supply opening, draft, decks, draft-review, draft-menu, shortlist, battle, positions, refine, response or timing}
+    stage=${2:?supply opening, draft, decks, draft-review, draft-menu, shortlist, exchange, battle, positions, refine, response or timing}
     seed=${3:?supply the first unused seed}
     count=${4:?supply the number of original games}
     [[ $seed =~ ^[0-9]+$ && $count =~ ^[1-9][0-9]*$ ]]
@@ -71,6 +71,12 @@ if [[ -f gtn-server ]]; then
             else
                 fit=(--positions "$job/trials.positions.gz" --position-weight .72 --draft-targets budget --ridge 96 --caution .75)
             fi
+            outputs+=(trials.positions.gz) ;;
+        exchange)
+            stage=mulligan
+            trainer=exchange
+            rollout=(--sites 8 --contrast exchange --record-positions)
+            fit=(--positions "$job/trials.positions.gz" --prior-weight 1)
             outputs+=(trials.positions.gz) ;;
         battle)
             init=battle.pt
@@ -117,7 +123,7 @@ if [[ -f gtn-server ]]; then
         done
         (cd "$job" && sha256sum "${outputs[@]}" | cmp - "$source_job/ROLLOUTS.sha256")
     fi
-    if [[ $stage == battle || -n $refit ]]; then
+    if [[ $stage == battle || $stage == mulligan || -n $refit ]]; then
         "$py" - "$trainer" "$2" "$stage" "$seed" "$count" "$refit" "$job" <<'PY'
 import json
 import sys
@@ -130,16 +136,19 @@ if stage == "battle" and bool(battle.tactics) != (trainer != "improve"):
     raise SystemExit("Use refine, response or timing for tactical weights, battle or positions for plain weights.")
 if mode in ("refine", "timing") and battle.ranker.timing is not None:
     raise SystemExit("Refine and timing require the tactical policy before end-turn adjustment.")
+opening = load_policy("opening.pt") if refit or stage == "mulligan" else None
+if stage == "mulligan" and (opening.composer is None or opening.composer.exchange is None):
+    raise SystemExit("Exchange refresh requires an opening checkpoint with exchange weights.")
 if refit:
-    model = StagedPolicy(load_policy("opening.pt"), battle)
+    model = StagedPolicy(opening, battle)
     info = json.loads((Path(job) / "trials.json").read_bytes())
     expected = dict(seed=int(seed), next_seed=int(seed) + int(count), stage=stage, fingerprint=model.fingerprint,
-                    sites={"opening": 1, "draft": 4, "battle": 4, "draft-menu": 1}.get(mode, 5),
+                    sites={"opening": 1, "draft": 4, "battle": 4, "draft-menu": 1, "exchange": 8}.get(mode, 5),
                     uniform_sites=mode in ("timing", "shortlist", "draft-review", "draft-menu"),
                     contrast_rate=.42 if mode == "timing" else 1.,
                     policies=["greedy:" + model.digest] * 2,
-                    contrast={"timing": "end_turn", "response": "response", "draft-menu": "draft_menu"}.get(mode),
-                    record_positions=mode in ("decks", "shortlist", "draft-review", "draft-menu", "positions", "refine", "response", "timing"),
+                    contrast={"timing": "end_turn", "response": "response", "draft-menu": "draft_menu", "exchange": "exchange"}.get(mode),
+                    record_positions=mode in ("decks", "shortlist", "draft-review", "draft-menu", "exchange", "positions", "refine", "response", "timing"),
                     align_draft=mode in ("decks", "shortlist", "draft-review", "draft-menu"),
                     followup_margin=4 if mode == "battle" else None,
                     close_margin={"battle": 2.5, "positions": 3, "refine": 5.5, "shortlist": 6}.get(mode))

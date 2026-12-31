@@ -5,7 +5,6 @@ All frames, branches and final scores of a seed belong to the same fold.
 """
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import os
@@ -19,6 +18,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from . import packing
 from .arena import decode_batch
 
 
@@ -122,8 +122,9 @@ def horizons(line, start, base):
     return [base + i if i < len(line) else -1 for i in offsets]
 
 
-def _chunk(lines):
+def _chunk(job):
     """Encode complete lines independently. The parent verifies the matched roots."""
+    _, lines = job
     vocab, meta = {}, []
     dense, values = array("f"), array("f")
     rows, cols = array("i"), array("i")
@@ -152,46 +153,18 @@ def _chunk(lines):
     return meta, list(vocab), dense, rows, cols, values
 
 
-def _chunks(paths):
-    from itertools import islice
-
-    for path in paths:
-        with gzip.open(path, "rb") as stream:
-            while lines := list(islice(stream, 80)):
-                yield lines
-
-
-def _packed(paths):
-    workers = int(os.environ.get("PHELREN_PACK_WORKERS", "1"))
-    if not 1 <= workers <= 32:
-        raise ValueError("PHELREN_PACK_WORKERS must be between 1 and 32")
-    if workers == 1:
-        yield from map(_chunk, _chunks(paths))
-    else:
-        from multiprocessing import get_context
-
-        # Consume the chunks in file order, even when a matched pair straddles a boundary.
-        with get_context("spawn").Pool(workers) as pool:
-            yield from pool.imap(_chunk, _chunks(paths))
-
-
 def pack(paths, rows):
     groups = defaultdict(list)
     for i, row in enumerate(rows):
         groups[row["seed"]].append(i)
-    vocab, seen, active = {}, set(), {}
-    rows_ix, cols = array("i"), array("i")
-    dense, values, scores = array("f"), array("f"), array("f")
+    seen, active = set(), {}
+    sparse = packing.Columns()
+    dense, scores = array("f"), array("f")
     folds = array("i")
     pair = [None] * len(rows)
-    for meta, keys, x, ix, ci, v in _packed(paths):
-        # Local indices make transport cheap. Extend the global vocabulary in
-        # first-seen order so that worker count cannot change initialization.
-        remap = np.array([vocab.setdefault(k, len(vocab)) for k in keys], np.int32)
-        rows_ix.frombytes((np.frombuffer(ix, np.int32) + len(scores)).tobytes())
-        cols.frombytes(remap[np.frombuffer(ci, np.int32)].tobytes())
+    for meta, keys, x, ix, ci, v in packing.packed(_chunk, paths, 80):
+        sparse.append(len(scores), keys, ix, ci, v)
         dense.extend(x)
-        values.extend(v)
         for seed, point, score, roots, n in meta:
             if point is None:
                 if seed in seen or len(roots) != len(groups[seed]):
@@ -218,13 +191,13 @@ def pack(paths, rows):
     if active or any(p is None for p in pair) or len(set(folds)) < 2:
         raise ValueError("incomplete position data or insufficient independent folds")
     dense = torch.frombuffer(dense, dtype=torch.float32).view(len(scores), -1)
-    indices = tuple(torch.frombuffer(t, dtype=torch.int32) for t in (rows_ix, cols))
+    indices = tuple(torch.frombuffer(t, dtype=torch.int32) for t in (sparse.rows, sparse.cols))
     # A large study can contain hundreds of thousands of frames. Assemble
     # directly into the final matrix instead of allocating a second copy.
     width = dense.shape[1]
-    x = torch.zeros(len(scores), width + len(vocab))
+    x = torch.zeros(len(scores), width + len(sparse.vocab))
     x[:, :width] = dense
-    x[:, width:][indices] = torch.frombuffer(values, dtype=torch.float32)
+    x[:, width:][indices] = torch.frombuffer(sparse.values, dtype=torch.float32)
     return (x.clamp_(-5, 5), torch.frombuffer(scores, dtype=torch.float32),
             torch.frombuffer(folds, dtype=torch.int32), torch.tensor(pair))
 

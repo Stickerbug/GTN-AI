@@ -234,7 +234,7 @@ class Trial(Episode):
                         self.last_slot = slot
                         self.next_choice = self.followup is not None
         if (self.positions is not None or self.deals is not None) and self.side(row) == 0:
-            if self.contrast == "exchange":
+            if self.contrast == "exchange" and not self.alternate:
                 if stage(row) == "mulligan":
                     self.timeline.append(snapshot(row["observation"], mulligan=True))
                 # Keep a short continuation for the value estimator, starting
@@ -287,7 +287,7 @@ class Trial(Episode):
                 row["control"] = score
                 if self.continuation:
                     self.replays.append((i, "rival_treatment"))
-                    # All draft checkpoints share a single unchanged line
+                    # Draft and exchange checkpoints share a single unchanged line
                     # up to turn one. Battle continuations start at different turns.
                     if not i or self.phase == "battle":
                         self.replays.append((i, "rival_control"))
@@ -301,7 +301,7 @@ class Trial(Episode):
             if self.restoring or (branch is not None and self.next_choice):
                 raise ValueError(f"missing replay decision for {self.seed}")
             if self.arm not in self.sample:
-                if self.arm == "rival_control" and self.phase == "draft":
+                if self.arm == "rival_control" and self.phase != "battle":
                     for sample in self.samples:
                         sample[self.arm] = score
                 else:
@@ -417,8 +417,9 @@ def _collect(args):
         if proposer.opponent_view != "full":
             raise ValueError("a proposed move requires a full-view policy")
     continuation = getattr(args, "continuation_b", None)
-    if continuation is not None and (not continuation or args.stage not in ("draft", "battle") or followup is not None):
-        raise ValueError("continuation comparisons require draft or one-step battle trials")
+    if continuation is not None:
+        if not continuation or followup is not None or (args.stage not in ("draft", "battle") and contrast != "exchange"):
+            raise ValueError("continuation comparisons require draft, exchange or one-step battle trials")
     recorded = getattr(args, "record_positions", False)
     if recorded and ((args.stage not in ("battle", "draft") and contrast != "exchange") or followup is not None):
         raise ValueError("position targets require draft, exchange or battle trials without follow-ups")
@@ -482,7 +483,7 @@ def _collect(args):
             counts["continuation"] = report["continuation"]
         expected = args.trials + counts["compared"] + counts["followups"]
         if continuation:
-            controls = counts["sampled_games"] if args.stage == "draft" else counts["compared"]
+            controls = counts["compared"] if args.stage == "battle" else counts["sampled_games"]
             expected += controls + counts["compared"]
         if report["errors"] or report["games"] != expected:
             raise RuntimeError(f"discard incomplete trials: {report['errors'][:3]}")

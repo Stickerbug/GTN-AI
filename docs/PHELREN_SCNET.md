@@ -8,7 +8,7 @@
 
 环境依赖包含 `orjson`，用于读取引擎响应和训练记录。已有环境若缺少它，可以在计算前用同一套 Python 安装 `tools/scnet/requirements.txt` 中指定的版本。缺少时仍可用标准库运行。
 
-批量读取战斗轨迹时，8 核作业默认留 2 核处理解压和汇总，6 个工作进程处理局面。小批试跑可以在提交前设置 `export PHELREN_PACK_WORKERS=1`，省去启动时间。
+批量读取组牌或战斗轨迹时，8 核作业默认留 2 核处理解压和汇总，6 个工作进程处理局面。各进程按文件顺序合并数据，切换进程数不会改变特征列顺序。小批试跑可以在提交前设置 `export PHELREN_PACK_WORKERS=1`，省去启动时间。
 
 位置预测只需一张卡。本目录的 `train.sbatch` 在 DTK 26.10 下默认开启 `PHELREN_FORECAST_GRAPH=1`，让完整批次复用计算图。直接从命令行运行训练模块时默认关闭。若加速库不支持图捕获，改用 `PHELREN_FORECAST_GRAPH=0` 并从已校验的对照样本重新拟合，无需重跑采样。
 
@@ -50,6 +50,7 @@ python -m gtn_ai.p3.bundle --cache runs/open \
 | `decks` | 按席位和选牌顺序对齐随机数，结合实际发牌估计牌组价值，学习选牌和重抽 | 5 |
 | `draft-review` | 对齐后续发牌，均匀抽取组牌比较点，使用两种折外模型估计收益 | 5 |
 | `draft-menu` | 均匀抽取一次选牌，从相同局面逐一走完所有合法选择，包含重抽 | 1 |
+| `exchange` | 以当前换牌方案为起点，逐张比较保留和换出，要求已有换牌权重 | 8 |
 | `shortlist` | 组牌时均匀抽取分差不超过 6 的决策，比较首选和次选 | 5 |
 | `battle` | 出牌并比较第二步 | 4 |
 | `positions` | 对比分数接近的动作，用后续局面辅助估值 | 5 |
@@ -77,7 +78,7 @@ job=$(sbatch --hold --parsable --time=00:20:00 train.sbatch "$PWD/releases/$dige
 
 每个 CPU 进程各跑一个 Rust 模拟器。训练侧能看见对手手牌和牌堆，陪练只用公开信息。模拟完成后，用一张卡更新候选权重。结果目录同时保存 `trials.jsonl.gz`、`trials.json`、`training.json`。保留这些文件即可在本地重新训练或和其他陪练样本合并。独立评估时固定另一段权重，给受训的开局和战斗分别搭配 `--fixed-battle`、`--fixed-opening`。
 
-模拟完成后先写入 `ROLLOUTS.sha256`，即使训练中断，也可先用 `sha256sum -c ROLLOUTS.sha256` 验证模拟数据并带回本地。`positions`、`decks`、`draft-review`、`draft-menu`、`shortlist`、`refine`、`response`、`timing` 还要取回配套的 `trials.positions.gz`。重用 `timing` 的局面预测还需 `estimates/` 和对应的 `ESTIMATES.sha256`。完成训练的作业另有 `SHA256SUMS`，它同时覆盖数据、训练摘要与模型。五分钟作业先用小批量估算耗时，不能用排队时间推算可用卡时。
+模拟完成后先写入 `ROLLOUTS.sha256`，即使训练中断，也可先用 `sha256sum -c ROLLOUTS.sha256` 验证模拟数据并带回本地。`positions`、`exchange`、`decks`、`draft-review`、`draft-menu`、`shortlist`、`refine`、`response`、`timing` 还要取回配套的 `trials.positions.gz`。重用 `timing` 的局面预测还需 `estimates/` 和对应的 `ESTIMATES.sha256`。完成训练的作业另有 `SHA256SUMS`，它同时覆盖数据、训练摘要与模型。五分钟作业先用小批量估算耗时，不能用排队时间推算可用卡时。
 
 开局、组牌和基础战斗训练会先用当前设备执行一次带权嵌入和优化器更新，检查节点上的算子是否可用。预检使用独立模型。若模拟已经完成，后面的训练因节点问题中断，可在原模式、种子和局数后追加原作业编号，直接复用模拟数据。
 

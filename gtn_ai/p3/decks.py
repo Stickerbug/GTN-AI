@@ -1,13 +1,13 @@
 """Cross-fitted deck scores for draft interventions. Never used during a match."""
 from __future__ import annotations
 
-import gzip
 from array import array
 from collections import Counter, defaultdict
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import torch
 
+from . import packing
 from .arena import decode_batch
 from .composition import curve
 
@@ -117,16 +117,10 @@ def intervention(row, profiles):
     return sample
 
 
-def pack(paths, rows, profiles, isolate):
-    """Join by seed and site, including the effect of every subsequent pick."""
-    groups = defaultdict(list)
-    for i, row in enumerate(rows):
-        groups[row["seed"]].append(i)
-    columns, starts = {}, {}
-    pairs = [None] * len(rows)
+def _chunk(job, *, profiles, isolate):
+    source, lines = job
+    columns, meta = {}, []
     row_ids, col_ids, values = array("i"), array("i"), array("f")
-    labels, folds = array("f"), array("i")
-    width = 2 if isolate else 1
 
     # Aligned continuations usually share the entire opposing deal.
     # Key by actual contents, so changed hands or draw orders are never conflated.
@@ -136,41 +130,57 @@ def pack(paths, rows, profiles, isolate):
         _deck(x, event, hand, queue, profiles, ordered=True)
         return x.items()
 
-    for source, path in enumerate(paths):
-        with gzip.open(path, "rb") as stream:
-            for seed, point, outcome, deal in map(decode_batch, stream):
-                if outcome not in (0., .5, 1.) or deal[0] != seed % 2 or deal[1] not in (0, 1):
-                    raise ValueError("invalid draft outcome or seat")
-                idx = len(labels)
-                if point is None:
-                    if seed in starts:
-                        raise ValueError("duplicate pregame seed")
-                    starts[seed] = (source, idx)
-                else:
-                    if not 0 <= point < len(groups[seed]) or seed not in starts:
-                        raise ValueError("unexpected draft replay")
-                    file, base = starts[seed]
-                    i = groups[seed][point]
-                    row = rows[i]
-                    if (source != file or pairs[i] is not None or labels[base] + .5 != row["control"]
-                            or outcome != row["treatment"] or tuple(deal[2:4]) != row["openings"]):
-                        raise ValueError("draft replay does not match original trial")
-                    pairs[i] = (base, idx)
-                if groups[seed] and tuple(deal[2:4]) != rows[groups[seed][0]]["openings"]:
-                    raise ValueError("opening events changed during the draft")
-                for offset, features in enumerate(_projections(deal, profiles, source, opponent, isolate)):
-                    for k, v in features.items():
-                        if v:
-                            col_ids.append(columns.setdefault(k, len(columns)))
-                            values.append(v)
-                    row_ids.extend(array("i", [idx * width + offset]) * (len(values) - len(row_ids)))
-                labels.append(outcome - .5)
-                folds.append(seed % 5)
+    idx = 0
+    for seed, point, outcome, deal in map(decode_batch, lines):
+        if outcome not in (0., .5, 1.) or deal[0] != seed % 2 or deal[1] not in (0, 1):
+            raise ValueError("invalid draft outcome or seat")
+        meta.append((seed, point, outcome, tuple(deal[2:4])))
+        for features in _projections(deal, profiles, source, opponent, isolate):
+            for k, v in features.items():
+                if v:
+                    col_ids.append(columns.setdefault(k, len(columns)))
+                    values.append(v)
+            row_ids.extend(array("i", [idx]) * (len(values) - len(row_ids)))
+            idx += 1
+    return source, meta, list(columns), row_ids, col_ids, values
+
+
+def pack(paths, rows, profiles, isolate):
+    groups = defaultdict(list)
+    for i, row in enumerate(rows):
+        groups[row["seed"]].append(i)
+    sparse, starts = packing.Columns(), {}
+    pairs = [None] * len(rows)
+    labels, folds = array("f"), array("i")
+    width = 2 if isolate else 1
+    encode = partial(_chunk, profiles=profiles, isolate=isolate)
+    for source, meta, keys, ix, ci, v in packing.packed(encode, paths, 384):
+        sparse.append(len(labels) * width, keys, ix, ci, v)
+        for seed, point, outcome, openings in meta:
+            idx = len(labels)
+            if point is None:
+                if seed in starts:
+                    raise ValueError("duplicate pregame seed")
+                starts[seed] = (source, idx)
+            else:
+                if not 0 <= point < len(groups[seed]) or seed not in starts:
+                    raise ValueError("unexpected draft replay")
+                file, base = starts[seed]
+                i = groups[seed][point]
+                row = rows[i]
+                if (source != file or pairs[i] is not None or labels[base] + .5 != row["control"]
+                        or outcome != row["treatment"] or openings != row["openings"]):
+                    raise ValueError("draft replay does not match original trial")
+                pairs[i] = (base, idx)
+            if groups[seed] and openings != rows[groups[seed][0]]["openings"]:
+                raise ValueError("opening events changed during the draft")
+            labels.append(outcome - .5)
+            folds.append(seed % 5)
     if any(p is None for p in pairs) or len(set(folds)) < 2:
         raise ValueError("missing interventions or insufficient independent seeds")
-    x = torch.zeros(len(labels) * width, len(columns))
-    indices = tuple(torch.frombuffer(a, dtype=torch.int32) for a in (row_ids, col_ids))
-    x[indices] = torch.frombuffer(values, dtype=torch.float32)
+    x = torch.zeros(len(labels) * width, len(sparse.vocab))
+    indices = tuple(torch.frombuffer(a, dtype=torch.int32) for a in (sparse.rows, sparse.cols))
+    x[indices] = torch.frombuffer(sparse.values, dtype=torch.float32)
     return (x.view(len(labels), width, -1), torch.frombuffer(labels, dtype=torch.float32), torch.frombuffer(folds, dtype=torch.int32),
             torch.tensor(pairs))
 
