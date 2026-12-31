@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from . import sequence, tactics
+from . import comparison, sequence, tactics
 from .features import FORMAT, SCORE_TOLERANCE, move_key
 from .positions import snapshot
 
@@ -223,12 +223,7 @@ def examples(paths, policy, positions, *, refine=False, budget=None):
         for r in read_trials([path], policy, rows, one_step=True):
             if r["stage"] != "battle":
                 raise ValueError("expected paired battle choices")
-            row = {k: r[k] for k in ("stage", "seed", "control", "treatment")}
-            row["source"] = i
-            if "rival_control" in r or "rival_treatment" in r:
-                if any(r.get(k) not in (0, .5, 1) for k in ("rival_control", "rival_treatment")):
-                    raise ValueError("invalid opponent continuation")
-                row["rival_gain"] = r["rival_treatment"] - r["rival_control"]
+            row = dict(comparison.paired_result(r), stage=r["stage"], source=i)
             if positions:
                 row["snapshot"] = snapshot(r["observation"])
             rows.append(row)
@@ -255,8 +250,6 @@ def examples(paths, policy, positions, *, refine=False, budget=None):
 
 def fit(rows, matrix, paths, weight, ridge, device, *, prior=None, strength=None, cache=None,
         continuation_weight=0.):
-    if continuation_weight and any("rival_gain" not in row for row in rows):
-        raise ValueError("every decision needs a paired opponent continuation")
     if paths:
         from .value import gains
         if prior is None:
@@ -268,11 +261,7 @@ def fit(rows, matrix, paths, weight, ridge, device, *, prior=None, strength=None
                                for i, group in groupby(rows, key=lambda r: r["source"])])
     else:
         score = torch.tensor([r["treatment"] - r["control"] for r in rows])
-    if continuation_weight:
-        # Both differences belong to the same menu. Switching opponents
-        # does not create another independent observation.
-        rival = torch.tensor([r["rival_gain"] for r in rows], dtype=score.dtype, device=score.device)
-        score = torch.lerp(score, rival, continuation_weight)
+    score = comparison.blend(rows, score, continuation_weight)
     if prior is not None:
         score = score[torch.tensor([r.get("used", False) for r in rows])]
         # Existing label IDs are a prefix. New kinds start with zero bias.

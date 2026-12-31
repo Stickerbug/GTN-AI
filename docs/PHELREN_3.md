@@ -417,6 +417,22 @@ python -m gtn_ai.p3.export runs/ordered.pt --opening runs/draft.pt \
 
 从原选分差 6 以内的候选中随机抽一个，只训练实际续打过的两条路线。使用同一局的其他时点时，共用原局结果并在同一折估计局面价值。省略 `--positions` 时只用终局。异机计算的折外估计可通过 `--estimates` 传入，按样本顺序提供每行一个 JSON 数组的 gzip，依次为种子、原选、改选、两条路线的终局得分和估计得分差。导出的单次推理直接包含改选，不在对战时续打。
 
+#### 用新对局更新出牌顺序
+
+新的试验使用正在评估的策略。训练时先还原排序前的选择，再对两张实际续打过的牌求分差。即使这两张牌原先分列第二和第三，得分也只归给这一次比较。每轮替换原有排序权重，推理时仍只比较一次。
+
+```bash
+P='runs/draft.pt|runs/ordered.pt'
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast sequence --sites 4 \
+  --uniform-sites --policy-a "$P" --policy-b "$P" --continuation-b runs/timed.pt \
+  --seed 1360001 --trials 2048 --record-positions --output runs/refresh.jsonl.gz
+python -m gtn_ai.p3.sequence runs/refresh.jsonl.gz --positions runs/refresh.positions.gz \
+  --init runs/ordered.pt --prior-weight 1 --ridge 600 --continuation-weight .35 \
+  --output runs/refreshed.pt
+```
+
+`--prior-weight 1` 让正则项约束新旧权重的差距，`--ridge` 越大，越倾向保留旧判断。默认的 `--prior-weight 0` 从零重新拟合。`--continuation-weight .35` 将原对手的估计与换对手后的终局得分差按 65% 和 35% 混合，要求每条记录都有两种续打结果。只用一个对手时省略 `--continuation-b` 和 `--continuation-weight`。升级前另取新种子，换座复核完整对局，并在不同对手上分别比较。
+
 ### 验证两步配合
 
 给 `trials` 或 `iterate` 的战斗采样增加 `--followup-margin 4`，对原打法和新打法各自再试一次同回合的后续选择。两条路线都按同一分差上限选择不同的备选动作。如果没有合适的下一步就沿用原结果。对手始终由原策略控制。每个种子至多四条路线，已执行的共同前缀只需要计算一次。恢复后核对局面、可选动作和原始选择，任何一处不符就丢弃整批。

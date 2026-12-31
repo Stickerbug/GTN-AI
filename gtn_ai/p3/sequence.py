@@ -112,45 +112,71 @@ class Sequence(nn.Module):
 
 def training(policy, path, *, positions=False):
     """Use only the tested pair. Other offers never inherit the terminal result."""
+    from .comparison import paired_result
     from .improve import read_trials
+    from .model import Policy
     from .positions import snapshot
 
     model = policy.ranker
-    if model is None or model.sequence is not None or policy.opponent_view != "full":
-        raise ValueError("start from a full-view tactical policy before sequence training")
+    if model is None or policy.opponent_view != "full":
+        raise ValueError("sequence training requires a full-view tactical policy")
+    # Refresh a single scorer. Its inputs are always relative to the pick
+    # made before reordering, even if both tested cards were runners-up.
+    base = policy
+    if model.sequence is not None:
+        spec = {k: v for k, v in policy.tactics.items() if k != "sequence"}
+        base = Policy(policy.net, policy.fingerprint, policy.digest, policy.device, policy.opponent_view, spec)
     keys = dict(model.labels)
-    rows, states, pairs, changes, gaps = [], [], [], [], []
+    rows, states, pairs, changes, gaps, active = [], [], [], [], [], []
     stream = read_trials([path], policy, one_step=True)
     while batch := list(islice(stream, 128)):
-        for row, (scores, _) in zip(batch, policy.predict(batch), strict=True):
+        current = policy.predict(batch)
+        raw = current if base is policy else base.predict(batch)
+        for row, (scores, _), (prior, _) in zip(batch, current, raw, strict=True):
             i, j = row["original"], row["other"]
             if (row["stage"] != "battle" or greedy_index(scores) != i
                     or j not in alternatives(row, scores, i)):
                 raise ValueError("expected the current policy and another distinct active play")
-            sample = {k: row[k] for k in ("seed", "original", "other", "control", "treatment")}
+            first = greedy_index(prior)
+            if i != first and not {i, j} <= {first, *alternatives(row, prior, first)}:
+                raise ValueError("comparison is outside the original shortlist")
+            sample = paired_result(row)
             if positions:
                 sample["snapshot"] = snapshot(row["observation"])
             rows.append(sample)
             menu = tactics.Menu(row["observation"], budget=model.budget)
-            a, left = menu.features(row["legal_actions"][i])
-            b, right = menu.features(row["legal_actions"][j])
+            picks = (first, i, j)
+            features = {k: menu.features(row["legal_actions"][k]) for k in set(picks)}
+            trio = [features[k] for k in picks]
             states.append(menu.context)
-            pairs.append([keys.setdefault(k, len(keys)) for k in (left, right)])
-            changes.append((a, b))
-            gaps.append(scores[j] - scores[i])
+            pairs.append([keys.setdefault(k, len(keys)) for _, k in trio])
+            changes.append([move for move, _ in trio])
+            gaps.append([prior[k] - prior[first] for k in (i, j)])
+            active.append([i != first, j != first])
     if not rows:
         raise ValueError("empty sequence trials")
     pair = torch.tensor(pairs)
-    before, after = torch.tensor(changes, dtype=torch.float32).unbind(1)
-    delta = after - before
-    h = torch.tensor(states, dtype=torch.float32).clamp_(-3, 3)
-    gain = model.gain(h, delta, *pair.clamp_max(len(model.labels)).T)
-    x = factors(delta, gain, torch.tensor(gaps), h)
+    moves = torch.tensor(changes, dtype=torch.float32)
+    delta = moves[:, 1:] - moves[:, :1]
+    h = torch.tensor(states, dtype=torch.float32).clamp_(-3, 3)[:, None].expand(-1, 2, -1)
+    ids = pair.clamp_max(len(model.labels))
+    gain = model.gain(h, delta, ids[:, :1], ids[:, 1:])
+    # The base card has score zero, including intercept and context terms.
+    terms = factors(delta, gain, torch.tensor(gaps), h) * torch.tensor(active)[..., None]
+    x = terms[:, 1] - terms[:, 0]
     bias = x.new_zeros((len(rows), len(keys)))
     ix = torch.arange(len(rows))
-    bias[ix, pair[:, 0]] -= CARD_SCALE
-    bias[ix, pair[:, 1]] += CARD_SCALE
+    bias[ix, pair[:, 1]] -= CARD_SCALE
+    bias[ix, pair[:, 2]] += CARD_SCALE
     return rows, list(keys), torch.cat((x, bias), 1)
+
+
+def previous(policy, keys):
+    head = policy.ranker.sequence
+    if head is None:
+        raise ValueError("prior weight requires an existing sequence scorer")
+    extra = len(keys) - len(policy.ranker.labels)
+    return torch.cat((head.weight, nn.functional.pad(head.bias[:-1] / CARD_SCALE, (0, extra))))
 
 
 def configure(policy, keys, w, threshold):
@@ -164,4 +190,4 @@ def configure(policy, keys, w, threshold):
 
 if __name__ == "__main__":
     from .comparison import train
-    train(__doc__, "sequence", training, configure, ridge=300., threshold=.02)
+    train(__doc__, "sequence", training, configure, ridge=300., threshold=.02, prior=previous)
