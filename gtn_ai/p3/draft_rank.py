@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 from array import array
+from copy import copy
 from itertools import islice
 from pathlib import Path
 
@@ -62,14 +63,20 @@ class DraftRanker(nn.Module):
         return logits
 
 
-def examples(policy, sources, position_weight):
+def examples(policy, sources, position_weight, *, transferred=False):
     """One sparse difference per actual intervention, without labeling untested cards."""
     from scipy.sparse import csr_matrix
 
     from . import decks
+    from .comparison import estimates, paired_result
     from .improve import read_trials
 
-    labels, seeds, targets, sizes = {}, set(), [], []
+    # We fit the replacement in the original logit coordinates. Applying
+    # the old correction first would change the margin it was trained on.
+    labels = policy.composer.labels.copy() if policy.composer is not None else {}
+    policy = copy(policy)
+    policy.composer = None
+    seeds, targets, sizes = set(), [], []
     values, indices, starts = array("f"), array("i"), array("i", [0])
     for trials, trace in sources:
         rows, profiles = [], {}
@@ -78,30 +85,38 @@ def examples(policy, sources, position_weight):
             for row, (scores, _) in zip(batch, policy.predict(batch), strict=True):
                 if row["stage"] != "draft" or row["seed"] in seeds:
                     raise ValueError("expected independent draft sources")
-                obs = row["observation"]
-                events = tuple(obs[side]["opening_event"]["id"] for side in ("self", "opponent"))
-                rows.append(dict(seed=row["seed"], openings=events, control=row["control"], treatment=row["treatment"]))
-                for cards in (obs["self"]["draft_picks"], obs["self"]["draft_options"], obs["opponent"]["draft_picks"]):
-                    for card in cards:
-                        if card["def_id"] not in profiles:
-                            profiles[card["def_id"]] = decks.profile(card)
+                rows.append(paired_result(row) if transferred else decks.intervention(row, profiles))
                 progress, choices = composition.terms(row)
                 top = max(scores)
-                for index, sign in ((row["original"], -1), (row["other"], 1)):
-                    gap = (scores[index] - top) / 12.
-                    indices.extend((0, 1, 2))
-                    values.extend((sign * gap, sign * .55 * max(-1., 3 * gap), sign * gap * progress))
+                compared = {row["original"]: -1, row["other"]: 1}
+                # A refresh keeps the old vocabulary, extending it in menu order.
+                # Only the observed comparison contributes to the regression.
+                for index in (range(len(choices)) if policy.draft else compared):
+                    sign = compared.get(index, 0)
+                    if sign:
+                        gap = (scores[index] - top) / 12.
+                        indices.extend((0, 1, 2))
+                        values.extend((sign * gap, sign * .55 * max(-1., 3 * gap), sign * gap * progress))
                     for key, value in choices[index]:
                         if value:
-                            indices.append(labels.setdefault(key, len(labels)) + 3)
-                            values.append(sign * value)
+                            column = labels.setdefault(key, len(labels)) + 3
+                            if sign:
+                                indices.append(column)
+                                values.append(sign * value)
                 starts.append(len(values))
         if not rows:
             raise ValueError("empty draft source")
         seeds.update(r["seed"] for r in rows)
         sizes.append(len(rows))
-        targets.append(decks.gains([trace], rows, profiles, position_weight))
+        if transferred:
+            predicted = estimates(trace, rows, dtype=torch.float64)
+            truth = torch.tensor([r["treatment"] - r["control"] for r in rows], dtype=predicted.dtype)
+            targets.append(torch.lerp(truth, predicted, position_weight))
+        else:
+            targets.append(decks.gains([trace], rows, profiles, position_weight))
     matrix = csr_matrix((values, indices, starts), shape=(sum(sizes), len(labels) + 3))
+    if policy.draft:
+        matrix = matrix.astype(np.float64)
     matrix.sum_duplicates()
     matrix.eliminate_zeros()
     return list(labels), matrix, torch.cat(targets).numpy(), sizes, len(seeds)
@@ -113,7 +128,8 @@ def fit(matrix, target, weights, ridge):
 
     n = matrix.shape[1]
     # CG uses double precision. Convert once, not twice in every sparse product.
-    matrix = matrix.astype(weights.dtype, copy=False)
+    weights = np.asarray(weights, dtype=np.float64)
+    matrix = matrix.astype(np.float64, copy=False)
     transposed = matrix.T
 
     def multiply(vector):
@@ -135,7 +151,11 @@ def main(argv=None):
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trials", type=Path, nargs="+")
-    p.add_argument("--positions", type=Path, required=True, nargs="+")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--positions", type=Path, nargs="+")
+    source.add_argument("--estimates", type=Path, nargs="+", help="aligned held-out forecasts in trial order")
+    p.add_argument("--prior-weight", type=float, help="center ridge on this fraction of the existing draft comparison")
+    p.add_argument("--coarse-update", action="store_true", help="fit only whole units of change around the prior")
     p.add_argument("--source-weights", type=float, nargs="+", help="per-comparison multipliers in file order")
     p.add_argument("--init", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
@@ -147,19 +167,38 @@ def main(argv=None):
             or not 0 < a.position_weight <= 1):
         p.error("use a new output, positive ridge, threshold in (0,1) and position weight in (0,1]")
     multipliers = a.source_weights or [1.] * len(a.trials)
-    if not len(multipliers) == len(a.trials) == len(a.positions) or not all(0 < w < math.inf for w in multipliers):
-        p.error("supply one position trace and one positive multiplier per trial file")
+    traces = a.estimates or a.positions
+    if not len(multipliers) == len(a.trials) == len(traces) or not all(0 < w < math.inf for w in multipliers):
+        p.error("supply one trace or forecast and one positive multiplier per trial file")
 
-    policy = load_policy(a.init, trainable=True)
-    if policy.opponent_view != "full":
-        p.error("expected a full-view neural opening policy")
-    sources = zip(a.trials, a.positions, strict=True)
-    keys, matrix, target, sizes, count = examples(policy, sources, a.position_weight)
+    policy = load_policy(a.init)
+    if policy.opponent_view != "full" or policy.ranker is not None:
+        p.error("expected a full-view opening policy")
+    if (policy.draft is None) != (a.prior_weight is None) or (
+            a.prior_weight is not None and not 0 <= a.prior_weight <= 1):
+        p.error("use --prior-weight in [0,1] only when updating an existing draft comparison")
+    if a.coarse_update and not a.prior_weight:
+        p.error("--coarse-update needs a positive prior weight")
+    sources = zip(a.trials, traces, strict=True)
+    keys, matrix, target, sizes, count = examples(policy, sources, a.position_weight, transferred=bool(a.estimates))
+    spec = dict(policy.draft or {})
+    prior = torch.zeros(matrix.shape[1], dtype=torch.float64)
+    if policy.draft:
+        old = policy.draft["coefficients"]
+        prior[:len(old)] = old.double() * a.prior_weight
+        target = target - matrix @ prior.numpy()
+    if a.coarse_update:
+        # Keep the full prior and inference features. Only estimate an update
+        # from changes of at least one unit, ignoring small context differences.
+        np.trunc(matrix.data, out=matrix.data)
+        matrix.eliminate_zeros()
     coef = fit(matrix, target, np.repeat(multipliers, sizes), a.ridge)
-    spec = dict(labels=keys, threshold=a.threshold, coefficients=coef)
+    spec.update(labels=keys, threshold=a.threshold, coefficients=(prior + coef).float())
     DraftRanker(spec)
     summary = dict(seeds=count, trials=len(target), source_sizes=sizes, source_weights=multipliers,
                    ridge=a.ridge, threshold=a.threshold, coefficients=len(coef), position_weight=a.position_weight)
+    if a.prior_weight is not None:
+        summary.update(prior_weight=a.prior_weight, coarse_update=a.coarse_update)
     weights = policy.net.state_dict()
     a.output.parent.mkdir(parents=True, exist_ok=True)
     save_epoch(a.output, dict(weights=weights, digest=digest_of(weights, draft=spec), parent=policy.digest,

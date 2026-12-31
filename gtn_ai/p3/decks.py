@@ -100,6 +100,21 @@ def isolated(deal, profiles, source):
     return x
 
 
+def intervention(row, profiles):
+    from .comparison import paired_result
+
+    if row["stage"] != "draft":
+        raise ValueError("expected a draft decision")
+    obs = row["observation"]
+    sample = paired_result(row)
+    sample["openings"] = tuple(obs[side]["opening_event"]["id"] for side in ("self", "opponent"))
+    for cards in (obs["self"]["draft_picks"], obs["self"]["draft_options"], obs["opponent"]["draft_picks"]):
+        for card in cards:
+            if card["def_id"] not in profiles:
+                profiles[card["def_id"]] = profile(card)
+    return sample
+
+
 def pack(paths, rows, profiles, isolate):
     """Join by seed and site, including the effect of every subsequent pick."""
     groups = defaultdict(list)

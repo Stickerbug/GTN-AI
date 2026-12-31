@@ -26,6 +26,8 @@ def paired_files(args, info):
     with tempfile.TemporaryDirectory() as work:
         with engine(args.engine, Path(work), args.vanilla, args.public_key,
                     require_full=True, checkpoint=True) as (_, fingerprint):
+            if not info:
+                info.update(fingerprint=fingerprint, opponent_view="full", count=0, seeds=0)
             if not (fingerprint == policy.fingerprint == info["fingerprint"]
                     and policy.opponent_view == info.get("opponent_view") == "full"):
                 raise ValueError("arena, weights and rehearsal cache must match")
@@ -35,37 +37,41 @@ def paired_files(args, info):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--cache", type=Path, help="omit for paired estimation without neural rehearsal")
     parser.add_argument("--init", type=Path, help="exact sampling checkpoint for PPO")
     for name in ("opening", "battle", "engine", "vanilla", "public-key"):
         parser.add_argument("--" + name, type=Path, help="paired simulated training only")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    manifest = args.cache / "manifest.json"
-    info = json.loads(manifest.read_text(encoding="utf-8"))
-    if info["format"] != FORMAT or info.get("split_version") != SPLIT_VERSION:
-        parser.error("rebuild stale cache before packaging")
     inputs = (args.opening, args.battle, args.engine, args.vanilla, args.public_key)
     paired = all(inputs)
     if any(inputs) and (not paired or args.init):
         parser.error("paired training requires --opening, --battle, --engine, --vanilla and --public-key only")
+    if not paired and not args.cache:
+        parser.error("provide --cache or a full paired simulator")
     policy = load_policy(args.init, trainable=True) if args.init else None
-    if not paired and info["source"] != (policy.digest if policy else "baseline"):
-        parser.error("cache and sampling policy mismatch")
-    if policy and (policy.fingerprint != info["fingerprint"]
-                   or policy.opponent_view != info.get("opponent_view", "public")):
-        parser.error("cache and sampling policy mismatch")
-    files = {"cache/manifest.json": manifest}
-    for i in range(info["shards"]):
-        name = f"{i:06d}.pt"
-        files[f"cache/{name}"] = args.cache / name
+    files, info = {}, {}
+    if args.cache:
+        manifest = args.cache / "manifest.json"
+        info = json.loads(manifest.read_text(encoding="utf-8"))
+        if info["format"] != FORMAT or info.get("split_version") != SPLIT_VERSION:
+            parser.error("rebuild stale cache before packaging")
+        if not paired and info["source"] != (policy.digest if policy else "baseline"):
+            parser.error("cache and sampling policy mismatch")
+        if policy and (policy.fingerprint != info["fingerprint"]
+                       or policy.opponent_view != info.get("opponent_view", "public")):
+            parser.error("cache and sampling policy mismatch")
+        files["cache/manifest.json"] = manifest
+        for i in range(info["shards"]):
+            name = f"{i:06d}.pt"
+            files[f"cache/{name}"] = args.cache / name
     for name in ("__init__", "model", "features", "probe", "train"):
         files[f"p3/{name}.py"] = Path(__file__).with_name(f"{name}.py")
     if policy:
         files["init.pt"] = args.init
     if paired:
         files.update(paired_files(args, info))
-        for name in ("arena", "trials", "improve", "positions", "value", "decks", "tactics", "rank", "guard", "timing",
+        for name in ("arena", "trials", "improve", "positions", "value", "decks", "draft_forecast", "tactics", "rank", "guard", "timing",
                      "composition", "draft_rank", "sequence", "exchange", "mulligan", "comparison", "equipment", "continuations"):
             files[f"p3/{name}.py"] = Path(__file__).with_name(f"{name}.py")
     if not all(path.is_file() for path in files.values()):

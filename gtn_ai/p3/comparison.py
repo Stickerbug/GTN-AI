@@ -30,17 +30,18 @@ def blend(rows, target, weight):
     return torch.lerp(target, rival, weight)
 
 
-def estimates(path, rows):
+def estimates(path, rows, *, dtype=torch.float32):
     """Verify a transferred forecast against every intervention before fitting."""
     import gzip
     with gzip.open(path, "rt", encoding="utf-8") as f:
         result = []
         for row, values in zip(rows, map(json.loads, f), strict=True):
-            if (values[:-1] != [row[k] for k in ("seed", "original", "other", "control", "treatment")]
-                    or not -1 <= values[-1] <= 1):
+            if (not isinstance(values, list) or len(values) != 6
+                    or values[:-1] != [row[k] for k in ("seed", "original", "other", "control", "treatment")]
+                    or type(values[-1]) not in (int, float) or not -1 <= values[-1] <= 1):
                 raise ValueError("mismatched forecast")
             result.append(values[-1])
-    return torch.tensor(result, dtype=torch.float32)
+    return torch.tensor(result, dtype=dtype)
 
 
 def train(description, objective, training, configure, *, ridge, threshold, prior=None):

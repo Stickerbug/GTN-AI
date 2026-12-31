@@ -236,7 +236,23 @@ python -m gtn_ai.p3.export runs/battle.pt --opening runs/reviewed.pt \
   --verify runs/smoke.jsonl.gz --output runs/reviewed.onnx
 ```
 
-每个文件分别按种子分五组估计后续牌组价值。同一种子的原局和所有分支留在同一组。每条样本只比较实际试过的两个动作，`--source-weights` 逐条加权，默认每条为 1。拟合用稀疏矩阵，推理不依赖 SciPy。复核器只在选牌阶段运行，不改开局事件、换起手、对战和基础网络。继续训练时使用原神经网络权重，重新拟合复核器。导出验证样本须包含组牌和对战。
+每个文件分别按种子分五组估计后续牌组价值。同一种子的原局和所有分支留在同一组。每条样本只比较实际试过的两个动作，`--source-weights` 逐条加权，默认每条为 1。拟合用稀疏矩阵，推理不依赖 SciPy。复核器只在选牌阶段运行，不改开局事件、换起手、对战和基础网络。首次拟合使用没有组牌复核器的开局权重。导出验证样本须包含组牌和对战。
+
+### 在已有组牌模型上继续学习
+
+已有比较器时用 `--prior-weight 1` 训练一次修正，保存时合并回原系数表。换起手的参数会保留，不增加推理层数。请分别采集训练和复测种子。下例先按种子分五折，预测实际发牌下更换选项的收益。每个样本只有未用过该种子的模型可以给它标注。新增的评估网络仅在训练时使用。
+
+```bash
+python -m gtn_ai.p3.draft_forecast runs/trials.jsonl.gz --positions runs/trials.positions.gz \
+  --init runs/opening.pt --blend 14 9 --output runs/gains.jsonl.gz
+python -m gtn_ai.p3.draft_rank runs/trials.jsonl.gz --estimates runs/gains.jsonl.gz \
+  --init runs/opening.pt --output runs/updated.pt --prior-weight 1 --position-weight .69 \
+  --ridge 160 --threshold .02
+```
+
+上述组合的目标由 31% 实战结果、42% 线性预测和 27% 小型神经网络预测构成。导入预估量时，逐条核对种子、两个选项及原局和分支的实际得分。若要分别比较各数据来源，按命令行顺序为每份试验提供一个文件。
+
+默认保留小数特征。`--coarse-update` 用于复现较保守的试验，按原模型的完整特征计算尚未解释的收益，再仅用特征差值的整数部分拟合这个余量。该选项对推理和已有参数没有取整操作。
 
 用独立种子换座验证改动。只试过原选择和次选项的数据无法说明改选第三项的收益。不要将这种单步结果当成整局提升。
 

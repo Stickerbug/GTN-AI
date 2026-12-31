@@ -40,7 +40,7 @@ echo "Start $(date -Is) job=$SLURM_JOB_ID queue=$SLURM_JOB_PARTITION"
 echo "Visible devices HIP=${HIP_VISIBLE_DEVICES:-unset} ROCR=${ROCR_VISIBLE_DEVICES:-unset} CUDA=${CUDA_VISIBLE_DEVICES:-unset}"
 sha256sum --quiet -c SHA256SUMS
 if [[ -f gtn-server ]]; then
-    stage=${2:?supply opening, draft, decks, shortlist, battle, positions, refine, response or timing}
+    stage=${2:?supply opening, draft, decks, draft-review, shortlist, battle, positions, refine, response or timing}
     seed=${3:?supply the first unused seed}
     count=${4:?supply the number of original games}
     [[ $seed =~ ^[0-9]+$ && $count =~ ^[1-9][0-9]*$ ]]
@@ -53,13 +53,19 @@ if [[ -f gtn-server ]]; then
     case "$stage" in
         opening) fit=(--context --caution .55) ;;
         draft) rollout=(--sites 4); fit=(--draft-targets cards --ridge 96 --caution .75) ;;
-        decks|shortlist)
+        decks|shortlist|draft-review)
             stage=draft
             rollout=(--sites 5 --align-draft --record-positions)
             if [[ $2 == shortlist ]]; then
                 rollout+=(--uniform-sites --close-margin 6)
             fi
-            fit=(--positions "$job/trials.positions.gz" --position-weight .72 --draft-targets budget --ridge 96 --caution .75)
+            if [[ $2 == draft-review ]]; then
+                trainer=draft_forecast
+                rollout+=(--uniform-sites)
+                fit=(--positions "$job/trials.positions.gz" --blend 14 9)
+            else
+                fit=(--positions "$job/trials.positions.gz" --position-weight .72 --draft-targets budget --ridge 96 --caution .75)
+            fi
             outputs+=(trials.positions.gz) ;;
         battle)
             init=battle.pt
@@ -92,11 +98,9 @@ if [[ -f gtn-server ]]; then
         *) echo "Unsupported stage $stage" >&2; exit 2 ;;
     esac
     if [[ $trainer == improve ]]; then
+        [[ -f cache/manifest.json ]] || { echo "This stage needs a rehearsal cache" >&2; exit 2; }
         fit+=(--cache cache --seed "$seed")
-    fi
-    # Run the same weighted embedding and optimizer path before collecting
-    # thousands of games. Some worker installations lack this HIP kernel.
-    if [[ $trainer == improve ]]; then
+        # Confirm the weighted embedding kernel before collecting thousands of games.
         "$py" -m p3.probe --cache cache --device cuda --steps 1
     fi
     if [[ -n $refit ]]; then
@@ -125,12 +129,12 @@ if refit:
     model = StagedPolicy(load_policy("opening.pt"), battle)
     info = json.loads((Path(job) / "trials.json").read_bytes())
     expected = dict(seed=int(seed), next_seed=int(seed) + int(count), stage=stage, fingerprint=model.fingerprint,
-                    sites={"opening": 1, "draft": 4, "battle": 4}.get(mode, 5), uniform_sites=mode in ("timing", "shortlist"),
+                    sites={"opening": 1, "draft": 4, "battle": 4}.get(mode, 5), uniform_sites=mode in ("timing", "shortlist", "draft-review"),
                     contrast_rate=.42 if mode == "timing" else 1.,
                     policies=["greedy:" + model.digest] * 2,
                     contrast={"timing": "end_turn", "response": "response"}.get(mode),
-                    record_positions=mode in ("decks", "shortlist", "positions", "refine", "response", "timing"),
-                    align_draft=mode in ("decks", "shortlist"),
+                    record_positions=mode in ("decks", "shortlist", "draft-review", "positions", "refine", "response", "timing"),
+                    align_draft=mode in ("decks", "shortlist", "draft-review"),
                     followup_margin=4 if mode == "battle" else None,
                     close_margin={"battle": 2.5, "positions": 3, "refine": 5.5, "shortlist": 6}.get(mode))
     for key, value in expected.items():
@@ -153,13 +157,15 @@ PY
     fi
     # A failed accelerator run must not invalidate completed simulation data.
     (cd "$job" && sha256sum "${outputs[@]}" > ROLLOUTS.sha256)
+    artifact=candidate.pt
+    if [[ $trainer == draft_forecast ]]; then artifact=gains.jsonl.gz; fi
     "$py" -m "p3.$trainer" "$job/trials.jsonl.gz" --init "$init" --device cuda \
-        --output "$job/candidate.pt" "${fit[@]}" | tee "$job/training.json"
+        --output "$job/$artifact" "${fit[@]}" | tee "$job/training.json"
     cd "$job"
     if [[ $trainer == timing ]]; then
         sha256sum estimates/*.npz | tee ESTIMATES.sha256
     fi
-    sha256sum "${outputs[@]}" training.json candidate.pt | tee SHA256SUMS
+    sha256sum "${outputs[@]}" training.json "$artifact" | tee SHA256SUMS
     echo "Finish $(date -Is)"
     exit 0
 fi
