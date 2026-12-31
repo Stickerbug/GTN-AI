@@ -76,6 +76,7 @@ def examples(paths, policy, *, positions=False):
     rows, states, moves, pairs, gaps, playing = [], [], [], [], [], []
     keys = {}
     for source, path in enumerate(paths):
+        start = len(rows)
         trials = read_trials([path], policy, rows, one_step=True)
         while batch := list(islice(trials, 112)):
             for r, (logits, _) in zip(batch, policy.predict(batch), strict=True):
@@ -102,6 +103,8 @@ def examples(paths, policy, *, positions=False):
                 states.append(menu.context)
                 moves.append([v - u for u, v in zip(left, right, strict=True)])
                 pairs.append([keys.setdefault(k, len(keys)) for k in (a, b)])
+        if len(rows) == start:
+            raise ValueError("empty end-turn source")
 
     if not rows:
         raise ValueError("no end-turn pairs")
@@ -117,11 +120,21 @@ def examples(paths, policy, *, positions=False):
     return rows, list(keys), matrix, 1 - 2 * direction
 
 
-def fit(policy, keys, matrix, target, ridge, threshold):
+def fit(policy, keys, matrix, target, ridge, threshold, *, sources=None):
     """Leave the prior and response choices intact, including unseen card labels."""
-    gram = matrix.T @ matrix
+    if not sources or all(n == count for n, count in sources):
+        gram, rhs = matrix.T @ matrix, matrix.T @ target
+    else:
+        # Mix mean losses, so collecting more trials for one opponent
+        # reduces noise without changing that opponent's training weight.
+        sizes, counts = zip(*sources)
+        gram = matrix.new_zeros(matrix.size(1), matrix.size(1))
+        rhs = target.new_zeros(matrix.size(1))
+        for x, y, count in zip(matrix.split(sizes), target.split(sizes), counts, strict=True):
+            gram.add_((x.T @ x) / len(x), alpha=count)
+            rhs.add_((x.T @ y) / len(y), alpha=count)
     gram.diagonal().add_(ridge)
-    w = torch.cholesky_solve((matrix.T @ target)[:, None], torch.linalg.cholesky(gram)).flatten()
+    w = torch.cholesky_solve(rhs[:, None], torch.linalg.cholesky(gram)).flatten()
     left, offsets, right = w.split((OFFSET, len(keys), len(w) - OFFSET - len(keys)))
     labels = dict(policy.ranker.labels)
     ids = [labels.setdefault(key, len(labels)) for key in keys]
@@ -148,6 +161,8 @@ def main(argv=None):
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--device", default="cpu")
     p.add_argument("--position-weight", type=float, default=.65)
+    p.add_argument("--source-counts", nargs="+", type=int,
+                   help="effective number of comparisons per file, in trial order (default: actual counts)")
     p.add_argument("--ridge", type=float, default=32.)
     p.add_argument("--threshold", type=float, default=.05)
     a = p.parse_args(argv)
@@ -155,6 +170,8 @@ def main(argv=None):
         p.error("use a new output, positive ridge and a threshold in (0,1)")
     if a.forecast_cache and not a.positions:
         p.error("--forecast-cache requires --positions")
+    if a.source_counts and (len(a.source_counts) != len(a.trials) or min(a.source_counts) < 1):
+        p.error("supply one positive effective count per trial file")
     if a.positions and (len(a.positions) != len(a.trials) or not 0 < a.position_weight <= 1):
         p.error("supply one position trace per trial file and a weight in (0,1]")
 
@@ -166,11 +183,17 @@ def main(argv=None):
         forecasts = torch.cat([gains([a.positions[i]], list(group), 1., device, cache=a.forecast_cache)
                                for i, group in groupby(rows, key=lambda r: r["source"])])
         target = torch.lerp(target, forecasts * sign, a.position_weight)
-    spec = fit(policy, keys, x, target, a.ridge, a.threshold)
+    sources = None
+    if a.source_counts:
+        sizes = [sum(1 for _ in group) for _, group in groupby(rows, key=lambda r: r["source"])]
+        sources = list(zip(sizes, a.source_counts, strict=True))
+    spec = fit(policy, keys, x, target, a.ridge, a.threshold, sources=sources)
     Ranker(spec)
     summary = dict(trials=len(rows), seeds=len({r["seed"] for r in rows}), coefficients=x.shape[1],
                    ridge=a.ridge, threshold=a.threshold, position_weight=a.position_weight if a.positions else 0,
                    device=a.device if a.positions else "cpu")
+    if sources:
+        summary.update(source_sizes=sizes, source_counts=a.source_counts)
     weights = policy.net.state_dict()
     a.output.parent.mkdir(parents=True, exist_ok=True)
     save_epoch(a.output, dict(weights=weights, digest=digest_of(weights, spec), parent=policy.digest,
