@@ -106,16 +106,19 @@ def fit(matrix, target, weights, ridge):
     from scipy.sparse.linalg import LinearOperator, cg
 
     n = matrix.shape[1]
+    # CG uses double precision. Convert once, not twice in every sparse product.
+    matrix = matrix.astype(weights.dtype, copy=False)
+    transposed = matrix.T
 
     def multiply(vector):
-        return matrix.T @ (weights * (matrix @ vector)) + ridge * vector
+        return transposed @ (weights * (matrix @ vector)) + ridge * vector
 
     d = matrix.power(2).T @ weights + ridge
     op = LinearOperator((n, n), matvec=multiply, dtype=weights.dtype)
     scale = LinearOperator((n, n), matvec=lambda x: x / d, dtype=weights.dtype)
-    coef, status = cg(op, matrix.T @ (target * weights), M=scale, rtol=1.e-7, maxiter=256)
+    coef, status = cg(op, transposed @ (target * weights), M=scale, rtol=1.e-7, maxiter=1024)
     if status:
-        raise RuntimeError("draft comparison fit did not converge")
+        raise RuntimeError(f"draft comparison fit did not converge (CG status {status})")
     return torch.from_numpy(coef).float()
 
 
