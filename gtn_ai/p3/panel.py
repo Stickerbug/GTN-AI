@@ -28,12 +28,46 @@ def _interval(mean, influence):
     return [mean - radius, mean + radius]
 
 
+def _sensitivity(groups, influence, overall, avg, sizes, details, matches):
+    """Reweight the original paired scores. No extra games or independence assumption."""
+    count = len(groups)
+    omitted = {}
+    if count > 1:
+        for family, change in groups.items():
+            # Remove a whole family, then compare it with the rest *within* seed.
+            other = (count * avg - change) / (count - 1)
+            part = influence[family]
+            rest = {k: (count * v - part[k]) / (count - 1) for k, v in overall.items()}
+            gap = {k: part[k] - v for k, v in rest.items()}
+            omitted[family] = dict(change=other, interval=_interval(other, rest),
+                                   gap=change - other, gap_interval=_interval(change - other, gap))
+    for row, (family, old, new) in zip(details, matches, strict=True):
+        size = sizes[family]
+        if size == 1:
+            if count > 1:
+                row["without_opponent"] = {k: omitted[family][k] for k in ("change", "interval")}
+            continue
+        # The family retains its weight. Its remaining opponents split it equally.
+        factor = 1 / (count * (size - 1))
+        change = avg + factor * (groups[family] - row["change"])
+        weights = overall.copy()
+        for seed, value in influence[family].items():
+            weights[seed] += factor * value
+        n = row["pairs"]
+        scale = factor / math.sqrt(n * (n - 1))
+        for seed, (a, b) in enumerate(zip(old["scores"], new["scores"], strict=True), row["seed"]):
+            weights[seed] -= scale * (b - a - row["change"])
+        row["without_opponent"] = dict(change=change, interval=_interval(change, weights))
+    return omitted
+
+
 def compare(matches):
     """Each entry is (family, incumbent report, challenger report).
 
     Give each family equal weight, then each opponent in that family equal
     weight. Both seats in a seed are already averaged in the arena report.
     """
+    matches = list(matches)
     sizes = Counter(family for family, _, _ in matches)
     if not sizes:
         raise ValueError("empty opposition")
@@ -55,7 +89,7 @@ def compare(matches):
         n = len(delta)
         avg = statistics.fmean(delta)
         se = statistics.stdev(delta) / math.sqrt(n)
-        details.append(dict(family=family, opponent=rival, seed=old["seed"], pairs=n,
+        details.append(dict(family=family, opponent=rival, full_view=old["full_view"], seed=old["seed"], pairs=n,
                             before=old["score"], after=new["score"], change=avg,
                             interval=[avg - 1.96 * se, avg + 1.96 * se],
                             regression=avg + 1.96 * se < -.02))
@@ -70,8 +104,10 @@ def compare(matches):
             overall[seed] += x / len(groups)
     avg = statistics.fmean(groups.values())
     intervals = {k: _interval(v, influence[k]) for k, v in groups.items()}
+    sensitivity = _sensitivity(groups, influence, overall, avg, sizes, details, matches)
     return dict(change=avg, interval=_interval(avg, overall), by_family=dict(groups),
-                family_intervals=intervals, opponents=details, seeds=len(overall))
+                family_intervals=intervals, opponents=details, seeds=len(overall),
+                without_family=sensitivity)
 
 
 def _group(item, actors):
