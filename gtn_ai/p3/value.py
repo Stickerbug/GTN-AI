@@ -8,6 +8,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import tempfile
 from array import array
 from collections import defaultdict
@@ -178,37 +179,120 @@ def pack(paths, rows):
             torch.frombuffer(folds, dtype=torch.int32), torch.tensor(pair))
 
 
+def _train_fold_net(net, z, scores, train, *, replay):
+    width = 384
+    replay = replay and len(train) >= 5 * width
+    options = dict(capturable=True, foreach=True) if replay else {}
+    optimizer = torch.optim.AdamW(net.parameters(), lr=.002, weight_decay=.08, **options)
+
+    def update(batch, *, capture=False):
+        logits = net(z.index_select(0, batch)).flatten()
+        loss = nn.functional.binary_cross_entropy_with_logits(logits, scores.index_select(0, batch))
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        norm = nn.utils.clip_grad_norm_(net.parameters(), 3, error_if_nonfinite=not capture)
+        optimizer.step()
+        return norm
+
+    # The first real batches initialize kernels and optimizer state. Capture
+    # only a full step. Each replay gets new indices and a fresh dropout mask.
+    graph = None
+    for epoch in range(4):
+        order = train[torch.randperm(len(train), device=z.device)]
+        for i, batch in enumerate(order.split(width)):
+            if not replay or len(batch) != width or (epoch == 0 and i < 4):
+                update(batch)
+                continue
+            if graph is None:
+                fixed = batch.clone()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                    norm = update(fixed, capture=True)
+            else:
+                fixed.copy_(batch)
+            graph.replay()
+            # Host checks cannot run during capture. Validate each replay
+            # before another update or any prediction can use these weights.
+            if not torch.isfinite(norm):
+                raise ValueError("non-finite forecast gradient")
+
+
+def _fit_fold(x, scores, folds, fold, *, replay=False):
+    # Keep initialization, dropout, and permutations local to this fold.
+    torch.random.default_generator.manual_seed(70412 + fold)
+    if x.is_cuda:
+        torch.cuda.default_generators[x.get_device()].manual_seed(70412 + fold)
+    train = (folds != fold).nonzero().flatten().to(x.device)
+    valid = (folds == fold).nonzero().flatten().to(x.device)
+    if len(train) < 2:
+        raise ValueError("insufficient independent training positions")
+    # Gather the training rows once for both statistics. No held-out row
+    # contributes to normalization or to a training batch.
+    points = x.index_select(0, train)
+    mean, dev = points.mean(0), points.std(0).clamp_min_(.45)
+    del points
+    z = (x - mean).div_(dev).clamp_(-6, 6)
+    result = scores.new_zeros(len(valid))
+    for _ in range(2):
+        net = nn.Sequential(nn.Linear(z.shape[1], 96), nn.SiLU(), nn.Dropout(.2),
+                            nn.Linear(96, 40), nn.SiLU(), nn.Linear(40, 1)).to(x.device)
+        _train_fold_net(net, z, scores, train, replay=replay)
+        net.eval()
+        with torch.no_grad():
+            result += net(z.index_select(0, valid)).flatten().sigmoid() / 2
+    return result
+
+
+def _shared_fold(job):
+    path, fold = job
+    torch.set_num_threads(1)
+    data = torch.load(path, mmap=True, weights_only=True)
+    return _fit_fold(*data, fold).numpy()
+
+
+def _use_graph(device):
+    return torch.device(device).type == "cuda" and os.environ.get("PHELREN_FORECAST_GRAPH") == "1"
+
+
 def estimate(x, scores, folds):
+    if not _use_graph(x.device):
+        return _estimate(x, scores, folds, replay=False)
+    # Accelerator graph warmup and capture run on a non-default stream.
+    with torch.cuda.device(x.device):
+        caller = torch.cuda.current_stream()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(caller)
+        with torch.cuda.stream(stream):
+            result = _estimate(x, scores, folds, replay=True)
+        caller.wait_stream(stream)
+        result.record_stream(caller)
+        return result
+
+
+def _estimate(x, scores, folds, *, replay):
+    active = [i for i in range(5) if (folds == i).any()]
+    workers = 1 if x.is_cuda else int(os.environ.get("PHELREN_FORECAST_WORKERS", "1"))
+    if not 1 <= workers <= 5:
+        raise ValueError("PHELREN_FORECAST_WORKERS must be between 1 and 5")
     predictions = torch.zeros_like(scores)
-    for fold in range(5):
-        valid = folds == fold
-        if not valid.any():
-            continue
-        torch.random.default_generator.manual_seed(70412 + fold)
-        if x.is_cuda:
-            torch.cuda.default_generators[x.get_device()].manual_seed(70412 + fold)
-        train = (~valid).nonzero().flatten()
-        if len(train) < 2:
-            raise ValueError("insufficient independent training positions")
-        valid, train = valid.to(x.device), train.to(x.device)
-        # Do not use a holdout position to fit scaling or network parameters.
-        mean, dev = x[train].mean(0), x[train].std(0).clamp_min(.45)
-        z = ((x - mean) / dev).clamp_(-6, 6)
-        for _ in range(2):
-            net = nn.Sequential(nn.Linear(z.shape[1], 96), nn.SiLU(), nn.Dropout(.2),
-                                nn.Linear(96, 40), nn.SiLU(), nn.Linear(40, 1)).to(x.device)
-            optimizer = torch.optim.AdamW(net.parameters(), lr=.002, weight_decay=.08)
-            for _ in range(4):
-                for batch in train[torch.randperm(len(train), device=x.device)].split(384):
-                    logits = net(z[batch]).flatten()
-                    loss = nn.functional.binary_cross_entropy_with_logits(logits, scores[batch])
-                    optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(net.parameters(), 3, error_if_nonfinite=True)
-                    optimizer.step()
-            net.eval()
-            with torch.no_grad():
-                predictions[valid] += net(z[valid]).flatten().sigmoid() / 2
+    if workers == 1 or len(active) < 2:
+        for i in active:
+            indices = (folds == i).nonzero().flatten().to(x.device)
+            predictions.index_copy_(0, indices, _fit_fold(x, scores, folds, i, replay=replay))
+        return predictions
+
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+
+    # One read-only input on disk. Avoid sending a potentially multi-GB tensor
+    # through worker queues or requiring the same amount of shared memory.
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "positions.pt"
+        torch.save((x, scores, folds), path)
+        with ProcessPoolExecutor(min(workers, len(active)), mp_context=get_context("spawn")) as pool:
+            outputs = pool.map(_shared_fold, [(path, i) for i in active])
+            for i, out in zip(active, outputs, strict=True):
+                predictions[folds == i] = torch.from_numpy(out)
     return predictions
 
 
@@ -231,7 +315,7 @@ def _cache_key(paths, rows, device):
     # Changing an action model or its ridge penalty does not change these
     # estimates. Changing the source grouping, order or any root does.
     key = hashlib.sha256(Path(__file__).read_bytes())
-    key.update(f"{torch.__version__}/{device}/{torch.get_num_threads()}".encode())
+    key.update(f"{torch.__version__}/{device}/{torch.get_num_threads()}/{_use_graph(device)}".encode())
     for path in paths:
         digest = hashlib.sha256()
         with Path(path).open("rb") as f:

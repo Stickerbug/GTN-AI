@@ -103,7 +103,7 @@ def main():
     p.add_argument("--stages", nargs="+", choices=STAGES, help="one paired intervention round per stage")
     p.add_argument("--cache", type=Path, help="full-view rehearsal cache for --stages")
     p.add_argument("--trials", type=int, default=4096, help="trial pairs per stage")
-    p.add_argument("--processes", type=int, default=1, help="parallel CPU collectors for --stages")
+    p.add_argument("--processes", type=int, default=1, help="parallel CPU collectors and evaluators")
     p.add_argument("--draft-targets", choices=DRAFT_TARGETS, default="all")
     p.add_argument("--context", action=argparse.BooleanOptionalAction,
                    help="use the incumbent's frozen representation for paired effect estimates")
@@ -136,8 +136,8 @@ def main():
         p.error("--lr requires --stages and a finite positive number")
     if a.draft_targets != "all" and "draft" not in (a.stages or ()):
         p.error("--draft-targets requires a draft stage")
-    if not 1 <= a.processes <= 64 or (a.processes > 1 and not a.stages):
-        p.error("--processes needs --stages and a count between 1 and 64")
+    if not 1 <= a.processes <= 64:
+        p.error("--processes must be between 1 and 64")
     if a.ridge is not None and not (a.stages and 0 < a.ridge < math.inf):
         p.error("--ridge requires --stages and a finite positive number")
     if a.caution is not None and not (a.stages and 0 <= a.caution < math.inf):
@@ -224,6 +224,7 @@ def main():
                 game=a.game, engine=a.engine,
                 vanilla=a.vanilla, public_key=a.public_key, device=a.arena_device,
                 seed=seed, workers=a.workers, batch=a.batch, games=games, pairs=pairs,
+                processes=a.processes if a.arena_device == "cpu" else 1,
                 view=("both" if equal else "a") if full else "none",
                 policy_a=lineup(a, one), policy_b=lineup(a, two) if equal else str(two),
                 sample_a=bool(games), sample_b=mirror, by_seed=not games and panel,

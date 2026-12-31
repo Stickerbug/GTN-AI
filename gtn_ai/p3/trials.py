@@ -12,7 +12,7 @@ from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 
-from .arena import Episode, run
+from .arena import Episode, partitions, run
 from .features import SCORE_TOLERANCE, greedy_index, move_key, opponent_view
 from .positions import lineup, snapshot
 
@@ -354,24 +354,17 @@ def collect(args):
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as work:
-        partitions = []
-        for i in range(workers):
-            start = i * args.trials // workers
-            end = (i + 1) * args.trials // workers
-            part = argparse.Namespace(**vars(args))
-            part.seed, part.trials = args.seed + start, end - start
-            part.output = Path(work) / f"{i}.gz"
-            partitions.append(part)
+        shards = [part for part, _ in partitions(args, "trials", workers, work)]
         # Spawn is safe even after the parent has initialized a GPU.
         with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
-            reports = list(pool.map(_collect, partitions))
+            reports = list(pool.map(_collect, shards))
         merged = reports[0].copy()
         counts = Counter()
         archive = Path(work) / "all.gz"
         # Concatenated gzip members need no decoding or re-encoding. Publish
         # only if every process finished with the requested policies and rules.
         with archive.open("xb") as out:
-            for part, report in zip(partitions, reports, strict=True):
+            for part, report in zip(shards, reports, strict=True):
                 if (any(report.get(k) != merged.get(k) for k in ("policies", "fingerprint", "proposer", "continuation"))
                         or report["seed"] != part.seed or report["next_seed"] != part.seed + part.trials):
                     raise ValueError("inconsistent trial shards")
@@ -384,7 +377,7 @@ def collect(args):
                     shutil.copyfileobj(source, out)
         if getattr(args, "record_positions", False):
             with positions_path(archive).open("xb") as out:
-                for part in partitions:
+                for part in shards:
                     with positions_path(part.output).open("rb") as source:
                         shutil.copyfileobj(source, out)
         publish(archive, args)

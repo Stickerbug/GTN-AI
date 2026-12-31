@@ -6,6 +6,10 @@
 
 当前环境使用 Sugon OS 8.9、Python 3.12、DTK 26.10、OpenMPI 5.0.3 和海光适配的 PyTorch 2.11。安装脚本只写当前目录的虚拟环境、软件包和运行目录，不改登录配置。环境已安装且已通过检查时跳过这一步。
 
+环境依赖包含 `orjson`，用于读取引擎响应和训练记录。已有环境若缺少它，可以在计算前用同一套 Python 安装 `tools/scnet/requirements.txt` 中指定的版本。缺少时仍可用标准库运行。
+
+位置预测只需一张卡。本目录的 `train.sbatch` 在 DTK 26.10 下默认开启 `PHELREN_FORECAST_GRAPH=1`，让完整批次复用计算图。直接从命令行运行训练模块时默认关闭。若加速库不支持图捕获，改用 `PHELREN_FORECAST_GRAPH=0` 并从已校验的对照样本重新拟合，无需重跑采样。
+
 单卡模式也需要加载 OpenMPI。海光 PyTorch 依赖 `libmpi.so.40` 中的 `MPIX_Query_rocm_support`，已确认 4.1.5 缺少该符号。准备脚本用 `ldd -r` 逐项检查扩展依赖和符号，结果保存在 `packages/runtime-libs.txt`。
 
 ```bash

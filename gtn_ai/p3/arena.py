@@ -8,12 +8,14 @@ import json
 import math
 import os
 import random
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter, defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -181,6 +183,57 @@ def report(scores, actions, engines, fingerprint, decisions, elapsed, errors):
     return result
 
 
+def partitions(args, field, workers, work):
+    """Partition whole seeds. Seat swaps, trial branches and fixed decks stay together."""
+    count = getattr(args, field)
+    for i in range(workers):
+        start, end = i * count // workers, (i + 1) * count // workers
+        part = argparse.Namespace(**vars(args))
+        part.seed, part.processes = args.seed + start, 1
+        setattr(part, field, end - start)
+        if args.output:
+            part.output = Path(work) / f"{i}.gz"
+        yield part, slice(start, end)
+
+
+def parallel(args, fixed, workers):
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+
+    field = "games" if args.games else "pairs"
+    if args.output and args.output.exists():
+        raise FileExistsError(args.output)
+    workdir = tempfile.TemporaryDirectory(dir=args.output.parent) if args.output else nullcontext()
+    with workdir as work:
+        parts, slices = zip(*partitions(args, field, workers, work))
+        decks = (fixed[s] if fixed else None for s in slices)
+        scores, counts, decisions = {}, [Counter(), Counter()], 0
+        ids = fp = None
+        # Keep inference in each worker. Only per-game scores and counts cross processes.
+        with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
+            for part, result in zip(parts, pool.map(_play, parts, decks), strict=True):
+                games, actions, names, rules, n, errors = result
+                seeds = range(part.seed, part.seed + getattr(part, field))
+                if (errors or len(games) != len(seeds)
+                        or any(len(games.get(s, ())) != (1 if args.games else 2) for s in seeds)):
+                    raise RuntimeError(f"incomplete arena shard starting at {part.seed}: {errors[:3]}")
+                if ids is not None and (ids, fp) != (names, rules):
+                    raise ValueError("inconsistent policies or rules between arena workers")
+                ids, fp = names, rules
+                scores.update(games)
+                decisions += n
+                for total, source in zip(counts, actions, strict=True):
+                    total.update(source)
+        if args.output:
+            archive = Path(work) / "episodes.gz"
+            with archive.open("xb") as out:
+                for part in parts:
+                    with part.output.open("rb") as source:
+                        shutil.copyfileobj(source, out)
+            args.output.hardlink_to(archive)
+    return scores, counts, ids, fp, decisions, []
+
+
 def run(args, *, jobs=None, continuation=None):
     start = time.monotonic()
     n = args.games or args.pairs
@@ -190,7 +243,6 @@ def run(args, *, jobs=None, continuation=None):
     stage = getattr(args, "stage", None)
     if align and (jobs is None or stage not in ("opening", "draft") or args.view != "a"):
         raise ValueError("aligned draws are for single-seat opening and draft trials only")
-    align_events = align and stage == "opening"
     path = getattr(args, "fixed_drafts", None)
     opponent = getattr(args, "opponent_drafts", None)
     if opponent is not None and (path is not None or getattr(args, "shared_opening", False)):
@@ -209,6 +261,38 @@ def run(args, *, jobs=None, continuation=None):
         elif any(not isinstance(pair, list) or len(pair) != 2
                  or not all(isinstance(d, dict) for d in pair) for pair in fixed):
             raise ValueError("expected one pair of fixed drafts per seed")
+    workers = getattr(args, "processes", 1) if jobs is None else 1
+    if not 1 <= workers <= 64:
+        raise ValueError("invalid arena process count")
+    if workers > 1 and n > 1:
+        batch = parallel(args, fixed, min(workers, n))
+    else:
+        batch = _play(args, fixed, jobs, continuation)
+    scores, counts, identities, fingerprint, decisions, errors = batch
+    view = args.view
+    opening = getattr(args, "opening_view", None)
+    shared_opening = getattr(args, "shared_opening", False)
+    result = report(scores, counts, identities[:2], fingerprint, decisions, time.monotonic() - start, errors)
+    if continuation:
+        result["continuation"] = identities[2]
+    result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
+    if opening is not None:
+        result["opening_view"] = opening
+    if fixed is not None:
+        if opponent is not None:
+            result["opponent_drafts"] = True
+        result["drafts_sha256"] = hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
+    if getattr(args, "by_seed", False) and not errors:
+        result["scores"] = [sum(scores[i]) / 2 for i in range(args.seed, args.seed + n)]
+    return result
+
+
+def _play(args, fixed, jobs=None, continuation=None):
+    n = args.games or args.pairs
+    align = getattr(args, "align_draft", False)
+    align_events = align and getattr(args, "stage", None) == "opening"
+    path = getattr(args, "fixed_drafts", None)
+    opponent = getattr(args, "opponent_drafts", None)
     if jobs is None:
         jobs = (Episode(seed, side) for seed in range(args.seed, args.seed + n)
                 for side in ((seed % 2,) if args.games else (0, 1)))
@@ -377,19 +461,7 @@ def run(args, *, jobs=None, continuation=None):
                     actor = controller(ep, side, row)
                     index, logp = choose(logits, ep.rng[side], samples[actor])
                     commands[i] = ep.record(row, identities[actor], index, logp, value, record[side], logits)
-    result = report(scores, counts, identities[:2], fingerprint, decisions, time.monotonic() - start, errors)
-    if continuation:
-        result["continuation"] = identities[2]
-    result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
-    if opening is not None:
-        result["opening_view"] = opening
-    if fixed is not None:
-        if opponent is not None:
-            result["opponent_drafts"] = True
-        result["drafts_sha256"] = hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
-    if getattr(args, "by_seed", False) and not errors:
-        result["scores"] = [sum(scores[i]) / 2 for i in range(args.seed, args.seed + n)]
-    return result
+    return scores, counts, identities, fingerprint, decisions, errors
 
 
 def main():
@@ -418,7 +490,8 @@ def main():
     count.add_argument("--games", type=int, help="single games, distinct seeds for training")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--batch", type=int, default=16)
-    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=1, help="Rust simulators per policy process")
+    parser.add_argument("--processes", type=int, default=1, help="independent simulators and policy batches")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--output", type=Path, help="new .jsonl.gz, omit to evaluate only")
     parser.add_argument("--by-seed", action="store_true", help="include paired mean scores in seed order")
@@ -427,7 +500,7 @@ def main():
         parser.error("--by-seed requires swapped pairs")
     n = args.games if args.games is not None else args.pairs
     if not (0 <= args.seed and 1 <= n and args.seed + n <= 2**64
-            and 1 <= args.batch <= 256 and 1 <= args.workers <= 64):
+            and 1 <= args.batch <= 256 and 1 <= args.workers <= 64 and 1 <= args.processes <= 64):
         parser.error("invalid seed, pairs, batch size or worker count")
     args.engine = args.engine or args.game / "target/release/gtn-server"
     result = run(args)
