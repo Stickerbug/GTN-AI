@@ -28,7 +28,7 @@ except ImportError:
 
 
 def unpack_piles(rows, cards):
-    """Expand visible pile cards in worker output order, including after a rewind.
+    """Expand visible cards in worker output order, including after a rewind.
 
     Only the offline engine may send a dictionary. Stored samples and policies
     always use ordinary schema-v3 observations, also with older engines.
@@ -39,29 +39,37 @@ def unpack_piles(rows, cards):
         if "pile_cards" in row:
             cards.extend(row.pop("pile_cards"))
         obs = row.get("observation")
-        if not cards or not obs or "deck_count" not in obs["self"]:
+        if not cards or not obs:
             continue
+        battle = "deck_count" in obs["self"]
         for side in (obs["self"], obs["opponent"]):
-            for zone in ("deck", "discard", "exile"):
-                for entry in side.get(zone, ()):
-                    if type(entry["card"]) is int:
-                        entry["card"] = cards[entry["card"]].copy()
-                ordered = side.get(zone + "_ordered", ())
-                for slot, card in enumerate(ordered):
+            if battle:
+                for zone in ("deck", "discard", "exile"):
+                    for entry in side.get(zone, ()):
+                        if type(entry["card"]) is int:
+                            entry["card"] = cards[entry["card"]].copy()
+                ordered = ("deck_ordered", "discard_ordered", "exile_ordered", "hand", "revealed_hand")
+            else:
+                ordered = ("draft_picks", "draft_options")
+            for zone in ordered:
+                entries = side.get(zone, ())
+                for slot, card in enumerate(entries):
                     if type(card) is int:
-                        ordered[slot] = dict(cards[card], slot=slot)
+                        entries[slot] = dict(cards[card], slot=slot)
     return rows
 
 
 @contextmanager
 def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
            *, require_full=False, checkpoint=False, phase_views=False, align_draft=False, align_events=False,
-           fixed_draft=False, opponent_draft=False, compact=False, finish=False):
+           fixed_draft=False, opponent_draft=False, compact=False, models_only=False, finish=False):
     # Do not pass database paths, service configuration, or signing secrets.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
     env.update(GTN_INSTANCE="dev", TOKIO_WORKER_THREADS="1")
     if compact:
         env["GTN_LAB_PILES"] = "1"
+        if models_only:
+            env["GTN_LAB_MODELS"] = "1"
     if vanilla:
         env["GTN_VANILLA_MOD"] = str(vanilla.resolve(strict=True))
     if public_key:
@@ -379,6 +387,11 @@ def _play(args, fixed, jobs=None, continuation=None):
     shared_opening = getattr(args, "shared_opening", False)
     if shared_opening and (any(samples) or args.games or args.output):
         raise ValueError("shared opening is only for greedy paired evaluation")
+    # A pure model rollout never requests the engine's baseline move. In
+    # that case the engine may also intern visible hands and draft choices.
+    models_only = not shared_opening and all(
+        name not in ("baseline", "random-draft") and not name.startswith(("v24:", "v24-random:"))
+        for name in names)
     models, legacy = {}, {}
     with ExitStack() as stack:
         workers = []
@@ -390,7 +403,7 @@ def _play(args, fixed, jobs=None, continuation=None):
                                                   align_draft=align,
                                                   align_events=align_events, fixed_draft=path is not None,
                                                   opponent_draft=opponent is not None, compact=True,
-                                                  finish=finish != "none"))
+                                                  models_only=models_only, finish=finish != "none"))
             if workers and fp != fingerprint:
                 raise ValueError("inconsistent game versions")
             fingerprint = fp
@@ -488,7 +501,7 @@ def _play(args, fixed, jobs=None, continuation=None):
                 side = ep.side(row)
                 actor = controller(ep, side, row)
                 name = names[actor]
-                default = row.pop("baseline")
+                default = row.pop("baseline", None) if models_only else row.pop("baseline")
                 if reference:
                     ep.fork.steps += 1
                     if ep.fork.primary is not None and ep.fork.saved is not None:
