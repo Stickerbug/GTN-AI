@@ -209,6 +209,25 @@ python -m gtn_ai.p3.improve runs/picks.jsonl.gz --field-trials runs/field.jsonl.
 
 建议分别报告换座直对、不同陪练上的配对得分变化和固定牌组复测。固定双方牌组可以单测换牌和战斗，只固定对手牌组可以同时检验自己的组牌。若同一场历史对局重复发牌，按原局合并后再估计误差，并同时检查按玩家等权的结果。模拟得分不能解释为对真人的胜率。
 
+### 根据已选卡牌复核组牌
+
+保留原开局网络，用从同一局面分出的两条完整对局学习选牌和刷新的收益差。输入只用当前可见的信息，包括双方已选的牌、费用曲线、开局事件、当前候选、剩余刷新次数和原网络的偏好。相同组合共用一个权重，双方相克关系换边后符号相反。未知组合的权重为零。模型只在预测另一项比原选择高出指定阈值时改选。
+
+训练前安装 `pip install -e '.[training,arena,p3-draft]'`。用 `trials --stage draft --align-draft --record-positions` 生成试验和同名局面文件。下面以两种对手为例。不同文件的种子不能重叠，试验文件和局面文件按相同顺序提供。旧策略采集的同规则试验也可使用，拟合时会用当前的 `--init` 重算各选项分数。
+
+```bash
+python -m gtn_ai.p3.draft_rank runs/self.jsonl.gz runs/field.jsonl.gz \
+  --positions runs/self.positions.gz runs/field.positions.gz \
+  --init runs/opening.pt --output runs/reviewed.pt \
+  --source-weights 1 1.8 --position-weight .72 --ridge 110 --threshold .02
+python -m gtn_ai.p3.export runs/battle.pt --opening runs/reviewed.pt \
+  --verify runs/smoke.jsonl.gz --output runs/reviewed.onnx
+```
+
+每个文件分别按种子分五组估计后续牌组价值。同一种子的原局和所有分支留在同一组。每条样本只比较实际试过的两个动作，`--source-weights` 逐条加权，默认每条为 1。拟合用稀疏矩阵，推理不依赖 SciPy。复核器只在选牌阶段运行，不改开局事件、换起手、对战和基础网络。继续训练时使用原神经网络权重，重新拟合复核器。导出验证样本须包含组牌和对战。
+
+用独立种子换座验证改动。只试过原选择和次选项的数据无法说明改选第三项的收益。不要将这种单步结果当成整局提升。
+
 ### 分阶段模型
 
 已将组牌与战斗分开时，采样、筛选和复测都要使用实际搭配。第 0 回合包含开局事件、组牌、事件子选择和换牌。之后由战斗模型接管。下例固定战斗策略，只练组牌。训练战斗时交换两个文件的位置，改用 `--fixed-opening` 和 `--stages battle`。

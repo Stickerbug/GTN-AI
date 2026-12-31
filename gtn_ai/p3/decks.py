@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 import torch
 
 from .arena import decode_batch
+from .composition import curve
 
 
 def profile(card):
@@ -27,16 +28,8 @@ def pick_features(obs):
     mine = Counter(c["def_id"] for c in own["draft_picks"])
     seen = obs["opponent"]["draft_picks"]
     enemy = Counter(c["def_id"] for c in seen)
-    energy = magic = damage = healing = equipment = 0.
-    for card in seen:
-        e, m = card.get("cost_e") or 0, card.get("cost_m") or 0
-        energy += e - 2
-        magic += (m > 0) - .20
-        damage += card.get("base_damage", 0) * max(1, card.get("base_hits", 1)) - 3
-        healing += card.get("base_heal", 0) - .75
-        equipment += (e + m if card["card_type"] == "root" else 0) - .48
-    # Centered feature scales, not quotas or prescribed picks.
-    pressure = [energy / 5, magic / 2, damage / 32, healing / 16, equipment / 6]
+    damage, healing, magic, energy, _, equipment = curve(seen)
+    pressure = [energy, magic, damage, healing, equipment]
     for card in own["draft_options"]:
         key = card["def_id"]
         yield key, [min(2, mine[key]), enemy[key], *pressure]

@@ -19,7 +19,7 @@ from .train import episodes
 class SingleSeat(torch.nn.Module):
     def __init__(self, policy):
         super().__init__()
-        self.net, self.ranker = policy.net, policy.ranker
+        self.net, self.ranker, self.composer = policy.net, policy.ranker, policy.composer
 
     def forward(self, ids, weights, indices, actions, *extra):
         # Dynamic, weighted segmented sum; no padded [menu, max_features, d] tensor.
@@ -28,24 +28,31 @@ class SingleSeat(torch.nn.Module):
             0, indices[:, None].expand_as(x), x)
         logits, value = self.net.score_features(
             features, actions.new_zeros(1), actions[None, :], torch.ones_like(actions[None, :], dtype=torch.bool))
+        if self.composer is not None:
+            return self.composer(logits, extra[0][None])[0], value
         return (self.ranker(logits[0], *extra) if self.ranker is not None else logits[0]), value
 
 
 def trace(policy, example):
     ranker = policy.ranker
     args = inputs(example, ranker.labels, ranker.responses, ranker.budget) if ranker else inputs(example)
+    if policy.composer is not None:
+        from .composition import inputs as draft_inputs
+        args["draft_terms"] = draft_inputs(example, policy.composer.labels)
     per_action = {"actions", "logits", "moves", "kinds", "groups", "response_roles", "response_features"}
+    axes = {name: {0: "options" if name in per_action else "tokens"}
+            for name in [*args, "logits"] if name != "context"}
+    if "draft_terms" in args:
+        axes["draft_terms"] = {0: "draft_slots"}
     buffer = io.BytesIO()
     torch.onnx.export(SingleSeat(policy).eval(), tuple(torch.from_numpy(x) for x in args.values()),
                       buffer, input_names=list(args), output_names=["logits", "value"],
-                      opset_version=18, dynamo=False, dynamic_axes={
-                          name: {0: "options" if name in per_action else "tokens"}
-                          for name in [*args, "logits"] if name != "context"})
+                      opset_version=18, dynamo=False, dynamic_axes=axes)
     return onnx.load_model_from_string(buffer.getvalue())
 
 
 def route_opening(model, setup):
-    # Both branches capture the same input tensors. Only the selected network runs.
+    # Only the selected network runs. The other branch accepts empty captures.
     def branch(graph, prefix):
         body = onnx.compose.add_prefix_graph(graph, prefix, rename_inputs=False)
         del body.input[:]
@@ -55,11 +62,14 @@ def route_opening(model, setup):
                                  then_branch=branch(setup.graph, "setup_"),
                                  else_branch=branch(model.graph, "battle_"))
     phase = onnx.helper.make_tensor_value_info("pregame", onnx.TensorProto.BOOL, [])
-    model.graph.CopyFrom(onnx.helper.make_graph([gate], "phelren", [*model.graph.input, phase],
+    fields = {t.name: t for t in [*model.graph.input, *setup.graph.input]}
+    model.graph.CopyFrom(onnx.helper.make_graph([gate], "phelren", [*fields.values(), phase],
                                                model.graph.output))
 
 
 def export(policy, rows, output, opening=None):
+    if policy.composer is not None:
+        raise ValueError("a draft comparison must be passed via --opening")
     example = rows[0]
     if policy.ranker is not None:
         example = next((r for r in rows if r["observation"]["round"]), None)
@@ -80,7 +90,13 @@ def export(policy, rows, output, opening=None):
         ids = [i for i, row in enumerate(rows) if row["observation"]["round"] == 0]
         if not 0 < len(ids) < len(rows):
             raise ValueError("verification needs both opening and battle decisions")
-        route_opening(model, trace(opening, rows[ids[0]]))
+        sample = rows[ids[0]]
+        if opening.composer is not None:
+            sample = next((r for r in rows if r["legal_actions"][0]["kind"] == "draft_pick"), None)
+            if sample is None:
+                raise ValueError("draft comparison verification needs a draft pick")
+            meta["draft_labels"] = json.dumps(list(opening.composer.labels), separators=(",", ":"))
+        route_opening(model, trace(opening, sample))
         meta.update(opening_digest=opening.digest, battle_digest=policy.digest, digest=predictor.digest)
     onnx.helper.set_model_props(model, meta)
     onnx.checker.check_model(model)

@@ -7,13 +7,13 @@ import gzip
 import json
 import math
 import random
-from collections import Counter
 from pathlib import Path
 
 import torch
 from torch.nn import functional as F
 
 from .arena import decode_batch
+from .composition import redraw
 from .decks import matchup_matrix, pick_features, profile
 from .features import FORMAT, VOCAB, greedy_index, opponent_view, rules
 from .model import _ranges, batch, device_for, digest_of, encode, load_policy
@@ -72,26 +72,6 @@ def read_trials(paths, policy, previous=(), *, one_step=False):
                         yield from children.values()
 
 
-def reroll_features(player):
-    """Value a redraw relative to this pool and the remaining draft, during fitting only."""
-    pool = player["draft_options"]
-    kind = pool[0]["card_type"]
-    target, budget = player["draft_target"], player["rerolls"]
-    left = target - len(player["draft_picks"])
-    picked = Counter(c["card_type"] for c in player["draft_picks"])
-    yield ("draw", kind), 1.
-    yield ("available", budget), 1.
-    for name, x in (("draws", budget / 3), ("left", left / target), ("per", min(1., budget / left)),
-                    ("near", left <= 3), ("last", left == 1), ("fresh", not picked[kind])):
-        if x:
-            yield (name,), x
-            yield ("draw", kind, name), x
-    for card in pool:
-        yield ("set", card["def_id"]), .6
-    for name, count in picked.items():
-        yield ("picked", name), count / 3
-
-
 def pack_trials(args, policy):
     # Keep only labels once the encoder has consumed each complete position.
     rows, current, split, picks = [], 0, None, []
@@ -126,7 +106,7 @@ def pack_trials(args, policy):
                 context = list(pick_features(row["observation"])) if args.field_trials else None
                 for i, action in enumerate(row["legal_actions"]):
                     if action["kind"] == "draft_reroll":
-                        for key, weight in reroll_features(row["observation"]["self"]):
+                        for key, weight in redraw(row["observation"]["self"], review=False):
                             slots.append(start + i)
                             keys.append(columns.setdefault(key, len(columns)))
                             values.append(1.5 * weight)

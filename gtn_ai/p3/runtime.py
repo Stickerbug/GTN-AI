@@ -55,6 +55,13 @@ class OnnxPolicy:
             if not self.split or self.opponent_view != "full" or len(keys) != len(self.labels):
                 raise ValueError("invalid tactical model metadata")
 
+        self.draft_labels = None
+        if "draft_labels" in meta:
+            keys = json.loads(meta["draft_labels"])
+            self.draft_labels = {tuple(k): i for i, k in enumerate(keys)}
+            if not self.split or self.opponent_view != "full" or len(keys) != len(self.draft_labels):
+                raise ValueError("invalid draft comparison metadata")
+
         self.responses = None
         if "response_labels" in meta:
             from .guard import Responses
@@ -68,6 +75,9 @@ class OnnxPolicy:
         if rules(row) != self.ruleset_fingerprint:
             raise ValueError("policy was trained on a different ruleset")
         feed = inputs(row, self.labels, self.responses, self.budget)
+        if self.draft_labels is not None:
+            from .composition import inputs as draft_inputs
+            feed["draft_terms"] = draft_inputs(row, self.draft_labels)
         if self.split:
             feed["pregame"] = np.asarray(row["observation"]["round"] == 0)
         logits, value = self.session.run(["logits", "value"], feed)

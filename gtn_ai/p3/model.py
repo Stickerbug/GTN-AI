@@ -108,27 +108,36 @@ def device_for(name):
     return device
 
 
-def digest_of(state, tactics=None):
+def digest_of(state, tactics=None, draft=None):
     digest = hashlib.sha256()
     for name, tensor in sorted(state.items()):
         digest.update(name.encode())
         digest.update(tensor.detach().cpu().contiguous().numpy().data)
-    if tactics is not None:
-        spec = dict(tactics)
+    for prefix, data in ((b"battle-comparison-v1", tactics), (b"draft-comparison-v1", draft)):
+        if data is None:
+            continue
+        spec = dict(data)
         weights = spec.pop("coefficients")
-        digest.update(b"battle-comparison-v1")
+        digest.update(prefix)
         digest.update(json.dumps(spec, sort_keys=True, allow_nan=False).encode())
         digest.update(weights.detach().cpu().contiguous().numpy().data)
     return digest.hexdigest()
 
 
 class Policy:
-    def __init__(self, net, fingerprint, digest, device, opponent_view, tactics=None):
+    def __init__(self, net, fingerprint, digest, device, opponent_view, tactics=None, draft=None):
         self.net = net.eval()
         self.fingerprint = fingerprint
         self.digest = digest
         self.opponent_view = opponent_view
         self.device = device
+        self.draft = draft
+        self.composer = None
+        if draft is not None:
+            from .draft_rank import DraftRanker
+            if tactics or opponent_view != "full":
+                raise ValueError("draft comparisons require a full-view opening policy")
+            self.composer = DraftRanker(draft).eval()
         self.tactics = tactics
         self.ranker = None
         if tactics is not None:
@@ -145,6 +154,8 @@ class Policy:
         logits, values = self.net(*batch(data, self.device))
         if self.ranker is not None:
             logits = self.ranker.revise(rows, logits.cpu(), data["groups"])
+        if self.composer is not None:
+            logits = self.composer.revise(rows, logits.cpu())
         return [(scores[:len(row["legal_actions"])], value)
                 for row, scores, value in zip(rows, logits.tolist(), values.tolist())]
 
@@ -153,19 +164,22 @@ def load_policy(path, device="cpu", *, trainable=False):
     target = device_for(device)
     saved = torch.load(path, map_location="cpu", weights_only=True)
     spec = saved.get("tactics")
-    if spec and trainable:
-        raise ValueError("use the original neural checkpoint to fit a new battle comparison")
-    if saved["format"] != FORMAT or saved["digest"] != digest_of(saved["weights"], spec):
+    draft = saved.get("draft_comparison")
+    if trainable and (spec or draft):
+        raise ValueError("use the original neural checkpoint for further neural training")
+    if saved["format"] != FORMAT or saved["digest"] != digest_of(saved["weights"], spec, draft):
         raise ValueError("incompatible or invalid P3 checkpoint")
     net = Network(saved["weights"]["emb.weight"].shape[0])
     net.load_state_dict(saved["weights"])
     return Policy(net.to(target), saved["fingerprint"], saved["digest"], target,
-                  saved.get("opponent_view", "public"), spec)
+                  saved.get("opponent_view", "public"), spec, draft)
 
 
 class StagedPolicy:
     """Batched equivalent of the deployed ONNX If, including its model identity."""
     def __init__(self, opening, battle):
+        if getattr(battle, "composer", None) is not None:
+            raise ValueError("a draft comparison belongs on the opening policy")
         if opening.ranker is not None:
             raise ValueError("the tactical comparison is a battle specialist")
         if opening.fingerprint != battle.fingerprint or opening.opponent_view != battle.opponent_view:
