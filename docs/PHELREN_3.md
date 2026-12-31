@@ -400,6 +400,21 @@ python -m gtn_ai.p3.export runs/responses.pt --opening runs/balanced.pt \
 
 每个对照文件可配一份后续局面记录，顺序一一对应。省略 `--positions` 时只用实际得分差。默认每种反制至少需要 64 次可辨认的对照，估计差值绝对值达到 0.009 才改选。来牌或候选反制受致盲隐藏、样本不足、没有放弃选项时沿用原策略。比较器在同一次推理中执行。旧权重和旧 ONNX 可继续使用。
 
+### 选择对手的装备
+
+```bash
+P='runs/draft.pt|runs/responses.pt'
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast equipment \
+  --sites 3 --uniform-sites --policy-a "$P" --policy-b "$P" --record-positions \
+  --trials 4096 --seed 1360001 --output runs/targets.jsonl.gz
+python -m gtn_ai.p3.equipment runs/targets.jsonl.gz --positions runs/targets.positions.gz \
+  --init runs/responses.pt --output runs/targets.pt
+```
+
+采样时在原选择以外等概率抽取一个装备槽，对照两种选择的终局得分。训练对同一局面的两个槽位做差，学习每种装备的影响和装备时长的共同影响。同名装备也能按入场时间区分。可以配合 `--continuation-b` 和 `--continuation-weight` 复测不同对手。
+
+只在必须单选且候选列表与对手整排装备逐项对应时改选。双方装备相同、身份不明、遇到未学过的装备或预测优势不超过阈值（默认 0.03）时保留原选择。排序表在加载时计算，随战斗策略一起导出，无需增加推理轮次。
+
 ### 继续出牌还是结束回合
 
 锁定主动牌、装备和目标的排序，再学习何时结束。这样只需要比较原策略最偏好的主动动作和结束回合，出牌时不会改选另一张牌。没有结束选项时沿用原策略，包括被强制出牌的回合。反制窗口仍由原来的反制策略决定。

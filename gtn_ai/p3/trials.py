@@ -19,7 +19,7 @@ from .positions import lineup, snapshot
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
 MULTI_SITE = ("opening", "draft", "battle", "mulligan")
 CONTRASTS = {"exchange": "mulligan", "sequence": "battle", "response": "battle", "end_turn": "battle",
-             "draft_reroll": "draft", "reroll_opening_event": "opening"}
+             "equipment": "battle", "draft_reroll": "draft", "reroll_opening_event": "opening"}
 DRAFT_TARGETS = ("all", "cards", "tested", "budget")
 
 
@@ -121,6 +121,16 @@ class Trial(Episode):
             offers = neighbors(row, index)
             self.swaps = self.probe.sample(offers, min(self.sites, len(offers)))
             return self.swaps[0] if self.swaps else None
+        if self.contrast == "equipment":
+            if (row["observation"].get("pending") or {}).get("choice_type") != "choose_equipment":
+                return None
+            # Sample physical slots, including differently aged copies of the same card.
+            slots = [i for i, a in enumerate(row["legal_actions"])
+                     if a["kind"] == "select_choice" and "candidate_slot" in a["payload"]]
+            if index not in slots or len(slots) < 2 or (self.rate < 1 and self.probe.random() >= self.rate):
+                return None
+            slots.remove(index)
+            return self.probe.choice(slots)
         if self.contrast == "sequence":
             from .sequence import alternatives
             if self.rate < 1 and self.probe.random() >= self.rate:
@@ -492,7 +502,7 @@ def main():
     cli.add_argument("--uniform-sites", action="store_true",
                      help="sample eligible decisions uniformly across the selected phase of each game")
     cli.add_argument("--close-margin", type=float, help="compare distinct top moves within this logit gap")
-    cli.add_argument("--contrast", choices=CONTRASTS, help="compare single exchanges, active plays, reactions, ending or rerolling")
+    cli.add_argument("--contrast", choices=CONTRASTS, help="compare exchanges, equipment targets, plays, reactions, ending or rerolling")
     cli.add_argument("--contrast-rate", type=float, default=1.,
                      help="probability to propose an alternative play or to test passing, ending or rerolling")
     cli.add_argument("--followup-margin", type=float, help="try an alternative next action on both battle lines")

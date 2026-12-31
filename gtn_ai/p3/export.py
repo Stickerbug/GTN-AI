@@ -47,11 +47,12 @@ class SingleSeat(torch.nn.Module):
 
 def trace(policy, example):
     ranker = policy.ranker
-    args = inputs(example, ranker.labels, ranker.responses, ranker.budget) if ranker else inputs(example)
+    args = inputs(example, ranker.labels, ranker.responses, ranker.budget, ranker.equipment) if ranker else inputs(example)
     if policy.composer is not None:
         from .composition import inputs as draft_inputs
         args["draft_terms"] = draft_inputs(example, policy.composer.labels)
-    per_action = {"actions", "logits", "moves", "kinds", "groups", "response_roles", "response_features"}
+    per_action = {"actions", "logits", "moves", "kinds", "groups", "response_roles", "response_features",
+                  "equipment_slots"}
     axes = {name: {0: "options" if name in per_action else "tokens"}
             for name in [*args, "logits"] if name != "context"}
     if "draft_terms" in args:
@@ -111,6 +112,8 @@ def export(policy, rows, output, opening=None):
             meta["tactical_budget"] = policy.ranker.budget
         if policy.ranker.responses is not None:
             meta["response_labels"] = json.dumps(policy.tactics["response"]["labels"], separators=(",", ":"))
+        if policy.ranker.equipment is not None:
+            meta["equipment_labels"] = json.dumps(policy.tactics["equipment"]["labels"], separators=(",", ":"))
     predictor = policy
     if opening:
         predictor = StagedPolicy(opening, policy)

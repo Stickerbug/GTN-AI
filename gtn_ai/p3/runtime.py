@@ -8,7 +8,7 @@ import numpy as np
 from .features import FORMAT, greedy_index, menu_features, opponent_view, rules
 
 
-def inputs(row, labels=None, responses=None, budget=None):
+def inputs(row, labels=None, responses=None, budget=None, equipment=None):
     ids, weights, indices = [], [], []
     groups = [] if labels is not None else None
     for index, bag in enumerate(menu_features(row, groups)):
@@ -25,6 +25,8 @@ def inputs(row, labels=None, responses=None, budget=None):
     if responses is not None:
         roles, features = responses.pack([row], len(row["legal_actions"]))
         feed.update(response_roles=roles[0], response_features=features[0])
+    if equipment is not None:
+        feed["equipment_slots"] = equipment.pack([row], len(row["legal_actions"]))[0]
     return feed
 
 
@@ -76,12 +78,19 @@ class OnnxPolicy:
                 raise ValueError("response labels require a tactical model")
             self.responses = Responses(json.loads(meta["response_labels"]))
 
+        self.equipment = None
+        if "equipment_labels" in meta:
+            from .equipment import Equipment
+            if self.labels is None:
+                raise ValueError("equipment labels require a tactical model")
+            self.equipment = Equipment(json.loads(meta["equipment_labels"]))
+
     def scores(self, row):
         if opponent_view(row["observation"]) != self.opponent_view:
             raise ValueError("observation does not match the policy's opponent view")
         if rules(row) != self.ruleset_fingerprint:
             raise ValueError("policy was trained on a different ruleset")
-        feed = inputs(row, self.labels, self.responses, self.budget)
+        feed = inputs(row, self.labels, self.responses, self.budget, self.equipment)
         if self.draft_labels is not None:
             from .composition import inputs as draft_inputs
             feed["draft_terms"] = draft_inputs(row, self.draft_labels)

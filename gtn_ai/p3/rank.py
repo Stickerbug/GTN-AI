@@ -60,6 +60,16 @@ class Ranker(nn.Module):
                 raise ValueError("invalid response comparison")
             self.register_buffer("response_table", nn.functional.pad(table, (0, 0, 1, 0)))
 
+        self.equipment = None
+        if "equipment" in data:
+            from .equipment import Equipment
+            gear = data["equipment"]
+            self.equipment = Equipment(gear["labels"])
+            self.equipment_threshold = gear["threshold"]
+            if not 0 < self.equipment_threshold < 1:
+                raise ValueError("invalid equipment threshold")
+            self.register_buffer("equipment_table", torch.from_numpy(self.equipment.table(gear["weights"])))
+
     @staticmethod
     def _pick(scores):
         top = scores.amax(-1, keepdim=True) - SCORE_TOLERANCE
@@ -129,11 +139,21 @@ class Ranker(nn.Module):
         selected = torch.arange(scores.shape[1], device=scores.device) == slot
         return torch.where(change & selected, scores.amax(-1, keepdim=True) + 1, scores)
 
+    def _target(self, scores, slots):
+        values = self.equipment_table[slots]
+        target = self._pick(values)
+        delta = values.gather(1, target) - values.gather(1, self._pick(scores))
+        selected = torch.arange(scores.shape[1], device=scores.device) == target
+        use = (delta > self.equipment_threshold) & selected
+        return torch.where(use, scores.amax(1, keepdim=True) + 1, scores)
+
     def forward(self, logits, context, moves, kinds, groups, *extra):
         args = logits[None], context[None], moves[None], kinds[None], groups[None]
         scores = self._compare(*args, *self.finalists(args[0], args[-1]))
         if self.responses is not None:
             scores = self._respond(scores, extra[0][None], extra[1][None])
+        if self.equipment is not None:
+            scores = self._target(scores, extra[-1][None])
         return scores[0]
 
     def revise(self, rows, logits, groups):
@@ -143,6 +163,11 @@ class Ranker(nn.Module):
             if subset:
                 roles, values = self.responses.pack([rows[i] for i in subset], scores.shape[1])
                 scores[subset] = self._respond(scores[subset], torch.from_numpy(roles), torch.from_numpy(values))
+        if self.equipment is not None:
+            subset = [i for i, r in enumerate(rows) if r["legal_actions"][0]["kind"] == "select_choice"]
+            if subset:
+                slots = self.equipment.pack([rows[i] for i in subset], scores.shape[1])
+                scores[subset] = self._target(scores[subset], torch.from_numpy(slots))
         return scores
 
     def _revise(self, rows, logits, groups):
