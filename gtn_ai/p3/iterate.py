@@ -225,7 +225,7 @@ def main():
         if prior:
             result["prior"] = str(prior)
 
-        def play(label, one, two, seed, games=None, mirror=False, *, pairs=a.pairs, equal=False):
+        def play(label, one, two, seed, games=None, mirror=False, *, pairs=a.pairs, equal=False, reference=None):
             view = ("both" if equal else "a") if full else "none"
             args = argparse.Namespace(
                 game=a.game, engine=a.engine,
@@ -234,6 +234,7 @@ def main():
                 processes=a.processes if a.arena_device == "cpu" else 1,
                 view=view, finish=view if a.finish_search and not games else "none",
                 policy_a=lineup(a, one), policy_b=lineup(a, two) if equal else str(two),
+                reference_a=lineup(a, reference) if reference else None,
                 sample_a=bool(games), sample_b=mirror, by_seed=not games and panel,
                 output=(path / f"{label}.jsonl.gz") if games else None)
             report = run(args)
@@ -256,10 +257,21 @@ def main():
                             str(path / "mixed.jsonl.gz"), "--cache", str(path / "cache"),
                             "--objective", "ppo", "--init", str(best), "--output", str(candidate),
                             "--device", a.device, "--seed", str(start)], check=True)
+        def paired(label, control, opponent, seed, **opts):
+            # Battle-only changes share the entire opening and often play
+            # identically until late in the match. Avoid replaying that work.
+            if a.fixed_opening:
+                new = play(label, candidate, opponent, seed, reference=best, **opts)
+                old = new["matched"]["reference"]
+                (path / f"{control}.json").write_text(json.dumps(old, indent=2), encoding="utf-8")
+            else:
+                new = play(label, candidate, opponent, seed, **opts)
+                old = play(control, best, opponent, seed, **opts)
+            return new, old
+
         def screen(prefix, held, pairs):
             head = play(prefix + "head", candidate, best, held, pairs=pairs, equal=True)
-            anchor = play(prefix + "anchor", candidate, a.anchor, held + pairs, pairs=pairs)
-            control = play(prefix + "control", best, a.anchor, held + pairs, pairs=pairs)
+            anchor, control = paired(prefix + "anchor", prefix + "control", a.anchor, held + pairs, pairs=pairs)
             result.update({prefix + k: r["score"] for k, r in
                            (("score", head), ("anchor", anchor), ("control", control))})
             return qualifies(head, anchor, control, panel=panel), control, anchor
@@ -282,8 +294,7 @@ def main():
                         tag = family if i == 0 else f"{family}-{i}"
                         opts = dict(pairs=a.retest_pairs, equal=family == "history")
                         seed = held + a.retest_pairs
-                        new = play(tag, candidate, opponent, seed, **opts)
-                        old = play(tag + "-control", best, opponent, seed, **opts)
+                        new, old = paired(tag, tag + "-control", opponent, seed, **opts)
                         result.update({tag: new["score"], tag + "_control": old["score"]})
                         matches.append((family, old, new))
                 report = result["panel"] = compare(matches)

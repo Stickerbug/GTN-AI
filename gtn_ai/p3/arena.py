@@ -198,6 +198,10 @@ def partitions(args, field, workers, work):
         yield part, slice(start, end)
 
 
+def _counters(args):
+    return [Counter() for _ in range(4 if getattr(args, "reference_a", None) else 2)]
+
+
 def parallel(args, fixed, workers):
     from concurrent.futures import ProcessPoolExecutor
     from multiprocessing import get_context
@@ -209,7 +213,7 @@ def parallel(args, fixed, workers):
     with workdir as work:
         parts, slices = zip(*partitions(args, field, workers, work))
         decks = (fixed[s] if fixed else None for s in slices)
-        scores, counts, decisions = {}, [Counter(), Counter()], 0
+        scores, counts, decisions = {}, _counters(args), 0
         ids = fp = None
         # Keep inference in each worker. Only per-game scores and counts cross processes.
         with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
@@ -239,6 +243,9 @@ def parallel(args, fixed, workers):
 def run(args, *, jobs=None, continuation=None):
     start = time.monotonic()
     n = args.games or args.pairs
+    reference = getattr(args, "reference_a", None)
+    if reference and (jobs is not None or args.games or args.output or args.sample_a or args.sample_b):
+        raise ValueError("matched policies require greedy swapped evaluation")
     if continuation and (jobs is None or args.output or args.sample_a or args.sample_b or args.view != "a"):
         raise ValueError("opponent continuations require greedy single-view trials")
     finish = getattr(args, "finish", "none")
@@ -278,19 +285,30 @@ def run(args, *, jobs=None, continuation=None):
     view = args.view
     opening = getattr(args, "opening_view", None)
     shared_opening = getattr(args, "shared_opening", False)
-    result = report(scores, counts, identities[:2], fingerprint, decisions, time.monotonic() - start, errors)
+    elapsed = time.monotonic() - start
+    if reference:
+        from .matched import summarize
+        if errors or len(scores) != n:
+            raise RuntimeError(f"incomplete matched games: {errors[:3]}")
+        result = summarize(scores, counts, identities, fingerprint, decisions, elapsed,
+                           getattr(args, "by_seed", False), report)
+    else:
+        result = report(scores, counts, identities[:2], fingerprint, decisions, elapsed, errors)
     if continuation:
         result["continuation"] = identities[2]
-    result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
+    context = dict(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
     if finish != "none":
-        result["finish_search"] = finish
+        context["finish_search"] = finish
     if opening is not None:
-        result["opening_view"] = opening
+        context["opening_view"] = opening
     if fixed is not None:
         if opponent is not None:
-            result["opponent_drafts"] = True
-        result["drafts_sha256"] = hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
-    if getattr(args, "by_seed", False) and not errors:
+            context["opponent_drafts"] = True
+        context["drafts_sha256"] = hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
+    result.update(context)
+    if reference:
+        result["matched"]["reference"].update(context)
+    elif getattr(args, "by_seed", False) and not errors:
         result["scores"] = [sum(scores[i]) / 2 for i in range(args.seed, args.seed + n)]
     return result
 
@@ -315,7 +333,13 @@ def _play(args, fixed, jobs=None, continuation=None):
         raise ValueError("two privileged seats are for matched evaluation only")
     finish = getattr(args, "finish", "none")
 
+    reference = getattr(args, "reference_a", None)
+    if reference:
+        from .matched import Fork, MatchedPolicies
+
     def begin(ep):
+        if reference:
+            ep.fork = Fork()
         command = ep.start(view, opening)
         if finish != "none":
             command["finish_view"] = 3 if finish == "both" else 1 << ep.swapped
@@ -335,14 +359,14 @@ def _play(args, fixed, jobs=None, continuation=None):
 
     commands = [begin(ep) for ep in episodes]
     record = [args.output is not None, args.output is not None and view != "a"]
-    counts = [Counter(), Counter()]
+    counts = _counters(args)
     scores = defaultdict(list)
     decisions = 0
     errors = []
     names = [args.policy_a, args.policy_b]
     samples = [args.sample_a, args.sample_b]
-    if continuation:
-        names.append(continuation)
+    if continuation or reference:
+        names.append(continuation or reference)
         samples.append(False)
 
     def controller(ep, side, row):
@@ -362,7 +386,8 @@ def _play(args, fixed, jobs=None, continuation=None):
         for _ in range(min(args.workers, size)):
             proc, fp = stack.enter_context(engine(args.engine, args.game, args.vanilla, args.public_key,
                                                   require_full=view != "none", phase_views=opening is not None,
-                                                  checkpoint=getattr(args, "checkpoint", False), align_draft=align,
+                                                  checkpoint=bool(reference) or getattr(args, "checkpoint", False),
+                                                  align_draft=align,
                                                   align_events=align_events, fixed_draft=path is not None,
                                                   opponent_draft=opponent is not None, compact=True,
                                                   finish=finish != "none"))
@@ -412,6 +437,8 @@ def _play(args, fixed, jobs=None, continuation=None):
             return f"{kind}:{legacy[path].digest}" if path else kind
 
         identities = [identity(name, sample) for name, sample in zip(names, samples)]
+        if reference:
+            routed = MatchedPolicies(models, names[0], reference)
         stream = None
         if args.output:
             stream = stack.enter_context(gzip.open(args.output, "xt", encoding="utf-8", compresslevel=2))
@@ -435,13 +462,20 @@ def _play(args, fixed, jobs=None, continuation=None):
                     if "error" in row:
                         errors.append(dict(seed=ep.seed, side=ep.swapped, error=row["error"]))
                     else:
-                        scores[ep.seed].append(ep.finish(row["winner"], stream))
+                        score = ep.finish(row["winner"], stream)
                         if finish != "none":
                             for side in (0, 1):
                                 if ep.actions[side, "finish_games"] and row["winner"] != (side ^ ep.swapped):
                                     ep.actions[side, "finish_misses"] += 1
-                        for (side, action), count in ep.actions.items():
-                            counts[side][action] += count
+                        if reference:
+                            score = ep.fork.complete(ep, score, counts)
+                            if score is None:
+                                commands[i] = {"resume": True, "point": 0}
+                                continue
+                        else:
+                            for (side, action), count in ep.actions.items():
+                                counts[side][action] += count
+                        scores[ep.seed].append(score)
                         if resume := ep.resume():
                             ep.actions.clear()
                             commands[i] = resume
@@ -455,6 +489,14 @@ def _play(args, fixed, jobs=None, continuation=None):
                 actor = controller(ep, side, row)
                 name = names[actor]
                 default = row.pop("baseline")
+                if reference:
+                    ep.fork.steps += 1
+                    if ep.fork.primary is not None and ep.fork.saved is not None:
+                        index = ep.fork.restore(ep, row)
+                        commands[i] = ep.record(row, identities[actor], index, 0., 0., False)
+                        continue
+                    if side == 0 and ep.fork.primary is not None:
+                        name = reference
                 if "winning_action" in row:
                     index = row["winning_action"]
                     if (finish != "both" and (finish != "a" or side != 0)) or not 0 <= index < len(row["legal_actions"]):
@@ -475,6 +517,9 @@ def _play(args, fixed, jobs=None, continuation=None):
                     elif name == "random-draft" or name.startswith("v24-random:"):
                         pick, logp = random_opening(row, ep.rng[side], default)
                     commands[i] = ep.record(row, identities[actor], pick, logp, 0., record[side])
+            if reference:
+                routed.apply(predict, episodes, batch, commands)
+                continue
             for name, slots in predict.items():
                 predictions = models[name].predict([batch[i] for i in slots])
                 for i, (logits, value) in zip(slots, predictions, strict=True):
@@ -498,6 +543,8 @@ def main():
         parser.add_argument("--policy-" + side, default="baseline",
                             help="baseline, random-draft, v24:ONNX, v24-random:ONNX, p3-onnx:ONNX, P3 .pt or opening.pt|battle.pt")
         parser.add_argument("--sample-" + side, action="store_true", help="sample PPO actions")
+    parser.add_argument("--reference-a",
+                        help="compare a second greedy P3 policy against the same B, reusing shared play")
     parser.add_argument("--shared-opening", action="store_true",
                         help="evaluate only battle play, both sides draft and mulligan with baseline")
     fixtures = parser.add_mutually_exclusive_group()

@@ -70,6 +70,20 @@ python -m gtn_ai.p3.probe --cache runs/open --device cpu
 
 `random-draft` 均匀随机选择事件、牌，不刷新，不换牌，子选择使用首项。可以选用 `v24:/path/model.onnx` 和 `v24-random:/path/model.onnx` 做第二组对照，需要对应权重和外部数据。这两项仅在战斗中调用旧模型，扩展多选均由 Rust 初始策略处理。适用于隔离开局的影响，无法完全复刻老服务的超时与子选择。搭配 `--pairs` 和 `--shared-opening` 时，双方都用同一套初始策略开局，由各自的模型接管战斗。为防止把混合策略当作单模型样本，该模式只输出评估统计。
 
+### 复用同一局的相同选择
+
+要比较两个 P3 版本面对同一对手的表现，可以给 `arena` 增加 `--reference-a`。每次换边都从头发牌。两版首次选择不同动作时保存决策前的局面，A 局结束后回到该点，让对照版接管之后所有选择。对手策略、座位、视野与短线检查选项相同。若整局都选得一样，两份报告直接使用同一结果。
+
+```bash
+python -m gtn_ai.p3.arena "${ENGINE[@]}" --policy-a 'opening.pt|candidate.pt' \
+  --reference-a 'opening.pt|incumbent.pt' --policy-b 'other.pt' \
+  --view a --by-seed --pairs 300 --seed 190001 --batch 64 --workers 1 --processes 3
+```
+
+主报告仍是 A 的成绩。`matched.reference` 是对照版结果，`matched.difference` 是 A 减去对照版的平均得分，`matched.paired_standard_error` 按换边后的同组差值计算。只有一对时省略标准误。`matched.shared_decisions` 统计省去的重复决策，`matched.simulated_decisions` 统计实际模拟的决策。两版在同一台机器上交替执行，计时和吞吐只在 `matched` 下汇总。
+
+这种方法适合只改战斗局部选择的版本。`iterate --fixed-opening` 自动为同对手的两场评测复用开局，直接交锋保持独立。修改早期组牌时可能很快分歧，节省的时间较少。该功能要求模拟器支持保存局面，只适用于贪心换边评测，不与动作采样或样本导出混用。
+
 ### 短线斩杀检查
 
 `--finish a` 给 A 开启检查，`--finish both` 给双方开启。仅用于贪心评估，检查方需要在战斗阶段拥有完整的对手视野。参数默认关闭。训练、采样和记录模型轨迹时保持关闭，避免混入未经模型选择的动作。
