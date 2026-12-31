@@ -12,10 +12,13 @@ from .protocol import ACTION_SCHEMA_VERSION, OBSERVATION_SCHEMA_VERSION, SERVICE
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 class DecisionService:
-    def __init__(self, policy: Policy):
+    def __init__(self, policy: Policy, *, finish_search=False):
         if bool(getattr(policy, "offline_only", False)):
             raise ValueError("offline-only search policies cannot be served")
+        if finish_search and (not getattr(policy, "pregame", False) or getattr(policy, "opponent_view", None) != "full"):
+            raise ValueError("finish search needs a full-view policy with pregame support")
         self.policy = policy
+        self.finish_search = finish_search
 
     def decide(self, request: dict[str, Any]) -> dict[str, Any]:
         if _as_int(request.get("api_version"), SERVICE_API_VERSION) != SERVICE_API_VERSION:
@@ -53,6 +56,7 @@ def make_handler(service: DecisionService):
                     "model": str(service.policy.name),
                     "pregame": bool(getattr(service.policy, "pregame", False)),
                     "opponent_view": getattr(service.policy, "opponent_view", "public"),
+                    "finish_search": service.finish_search,
                     "ruleset_fingerprint": str(
                         getattr(service.policy, "ruleset_fingerprint", "") or ""
                     ),
@@ -98,8 +102,10 @@ def make_handler(service: DecisionService):
     return Handler
 
 
-def serve(*, host: str = "127.0.0.1", port: int = 8767, policy_name: str = "heuristic", seed: int = 0) -> None:
-    service = DecisionService(policy_from_name(policy_name, seed=seed, exploration=0.0))
+def serve(*, host: str = "127.0.0.1", port: int = 8767, policy_name: str = "heuristic",
+          seed: int = 0, finish_search: bool = False) -> None:
+    policy = policy_from_name(policy_name, seed=seed, exploration=0.0)
+    service = DecisionService(policy, finish_search=finish_search)
     server = ThreadingHTTPServer((host, int(port)), make_handler(service))
     print(f"GTN AI {service.policy.name} listening on http://{host}:{port}", flush=True)
     try:
@@ -116,8 +122,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8767)
     parser.add_argument("--policy", default="heuristic")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--finish-search", action="store_true",
+                        help="ask a compatible duel host to check for a forced finish before calling the policy")
     args = parser.parse_args(argv)
-    serve(host=args.host, port=args.port, policy_name=args.policy, seed=args.seed)
+    serve(host=args.host, port=args.port, policy_name=args.policy, seed=args.seed, finish_search=args.finish_search)
     return 0
 
 

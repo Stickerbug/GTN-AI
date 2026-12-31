@@ -56,7 +56,7 @@ def unpack_piles(rows, cards):
 @contextmanager
 def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Path | None = None,
            *, require_full=False, checkpoint=False, phase_views=False, align_draft=False, align_events=False,
-           fixed_draft=False, opponent_draft=False, compact=False):
+           fixed_draft=False, opponent_draft=False, compact=False, finish=False):
     # Do not pass database paths, service configuration, or signing secrets.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GTN_")}
     env.update(GTN_INSTANCE="dev", TOKIO_WORKER_THREADS="1")
@@ -77,6 +77,8 @@ def engine(binary: Path, root: Path, vanilla: Path | None = None, public_key: Pa
                 raise ValueError("unknown arena protocol")
             if require_full and not info.get("full_view"):
                 raise ValueError("this engine lacks the Phelren opponent view")
+            if finish and not info.get("finish_view"):
+                raise ValueError("this lab engine lacks full-view finish search")
             if phase_views and not info.get("opening_view"):
                 raise ValueError("this lab engine lacks separate round-zero views")
             if align_draft and not info.get("align_draft"):
@@ -239,6 +241,10 @@ def run(args, *, jobs=None, continuation=None):
     n = args.games or args.pairs
     if continuation and (jobs is None or args.output or args.sample_a or args.sample_b or args.view != "a"):
         raise ValueError("opponent continuations require greedy single-view trials")
+    finish = getattr(args, "finish", "none")
+    if finish != "none" and (jobs is not None or args.output or args.sample_a or args.sample_b
+                             or finish not in ("a", "both") or args.view not in (finish, "both")):
+        raise ValueError("finish search requires greedy evaluation and full view for every searching seat")
     align = getattr(args, "align_draft", False)
     stage = getattr(args, "stage", None)
     if align and (jobs is None or stage not in ("opening", "draft") or args.view != "a"):
@@ -276,6 +282,8 @@ def run(args, *, jobs=None, continuation=None):
     if continuation:
         result["continuation"] = identities[2]
     result.update(seed=args.seed, next_seed=args.seed + n, shared_opening=shared_opening, full_view=view)
+    if finish != "none":
+        result["finish_search"] = finish
     if opening is not None:
         result["opening_view"] = opening
     if fixed is not None:
@@ -305,8 +313,12 @@ def _play(args, fixed, jobs=None, continuation=None):
         raise ValueError("a separate opening view is only for paired greedy policy evaluation")
     if args.output and view == "both":
         raise ValueError("two privileged seats are for matched evaluation only")
+    finish = getattr(args, "finish", "none")
+
     def begin(ep):
         command = ep.start(view, opening)
+        if finish != "none":
+            command["finish_view"] = 3 if finish == "both" else 1 << ep.swapped
         if align:
             command["align_draft"] = True
             if align_events:
@@ -352,7 +364,8 @@ def _play(args, fixed, jobs=None, continuation=None):
                                                   require_full=view != "none", phase_views=opening is not None,
                                                   checkpoint=getattr(args, "checkpoint", False), align_draft=align,
                                                   align_events=align_events, fixed_draft=path is not None,
-                                                  opponent_draft=opponent is not None, compact=True))
+                                                  opponent_draft=opponent is not None, compact=True,
+                                                  finish=finish != "none"))
             if workers and fp != fingerprint:
                 raise ValueError("inconsistent game versions")
             fingerprint = fp
@@ -423,6 +436,10 @@ def _play(args, fixed, jobs=None, continuation=None):
                         errors.append(dict(seed=ep.seed, side=ep.swapped, error=row["error"]))
                     else:
                         scores[ep.seed].append(ep.finish(row["winner"], stream))
+                        if finish != "none":
+                            for side in (0, 1):
+                                if ep.actions[side, "finish_games"] and row["winner"] != (side ^ ep.swapped):
+                                    ep.actions[side, "finish_misses"] += 1
                         for (side, action), count in ep.actions.items():
                             counts[side][action] += count
                         if resume := ep.resume():
@@ -438,7 +455,14 @@ def _play(args, fixed, jobs=None, continuation=None):
                 actor = controller(ep, side, row)
                 name = names[actor]
                 default = row.pop("baseline")
-                if shared_opening and row["observation"]["round"] == 0:
+                if "winning_action" in row:
+                    index = row["winning_action"]
+                    if (finish != "both" and (finish != "a" or side != 0)) or not 0 <= index < len(row["legal_actions"]):
+                        raise ValueError("unrequested or invalid winning action")
+                    ep.actions[side, "finish_actions"] += 1
+                    ep.actions[side, "finish_games"] = 1
+                    commands[i] = ep.record(row, identities[actor], index, 0., 0., False)
+                elif shared_opening and row["observation"]["round"] == 0:
                     commands[i] = ep.record(row, "baseline", default, 0., 0., False)
                 elif name in models:
                     predict[name].append(i)
@@ -483,6 +507,8 @@ def main():
                           help="eval JSONL, one {event,cards,edit?} per seed for B while A drafts normally")
     parser.add_argument("--view", choices=("a", "both", "none"), default="a",
                         help="which policy sees the opponent's cards; both is evaluation-only")
+    parser.add_argument("--finish", choices=("a", "both", "none"), default="none",
+                        help="try bounded forced finishes on these full-view seats during greedy evaluation")
     parser.add_argument("--opening-view", choices=("a", "both", "none"),
                         help="paired diagnostic only: override --view through the mulligan")
     count = parser.add_mutually_exclusive_group()

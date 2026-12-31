@@ -70,6 +70,21 @@ python -m gtn_ai.p3.probe --cache runs/open --device cpu
 
 `random-draft` 均匀随机选择事件、牌，不刷新，不换牌，子选择使用首项。可以选用 `v24:/path/model.onnx` 和 `v24-random:/path/model.onnx` 做第二组对照，需要对应权重和外部数据。这两项仅在战斗中调用旧模型，扩展多选均由 Rust 初始策略处理。适用于隔离开局的影响，无法完全复刻老服务的超时与子选择。搭配 `--pairs` 和 `--shared-opening` 时，双方都用同一套初始策略开局，由各自的模型接管战斗。为防止把混合策略当作单模型样本，该模式只输出评估统计。
 
+### 短线斩杀检查
+
+`--finish a` 给 A 开启检查，`--finish both` 给双方开启。仅用于贪心评估，检查方需要在战斗阶段拥有完整的对手视野。参数默认关闭。训练、采样和记录模型轨迹时保持关闭，避免混入未经模型选择的动作。
+
+```bash
+python -m gtn_ai.p3.arena "${A[@]}" --policy-a 'opening.pt|battle.pt' --policy-b 'opening.pt|battle.pt' \
+  --pairs 200 --seed 180001 --view a --finish a --by-seed
+```
+
+服务端可给推理进程加 `--finish-search`。健康检查的 `finish_search` 通知配套游戏服在请求打分前检查当前动作。需要支持开局的完整对手视野模型。检查由规则进程完成，单独加载 ONNX 只会运行网络和已训练的比较器。
+
+普通单挑中，双方均未失明、对手生命不超过 40 且存在多个可选动作时，每次最多试算 28 个动作、五步。同一回合内必须覆盖对手所有可能反制和放弃反制。涉及随机结果、己方牌堆变动或无法完整检查的回应分支会放弃该线路。只提交当前合法菜单的首步，之后重新判断。未找到可证明的线路就照常询问模型。对局本身的随机数、牌序和玩家操作不变。
+
+每一方的 `actions` 中，`finish_actions` 是采用的动作数，`finish_games` 是至少触发一次的局数，`finish_misses` 是触发后未获胜的局数。零值可省略。统计增益时在相同种子和座次上关闭检查再比较，不能把触发次数当成多赢的局数。
+
 ### 按给定牌组换座
 
 用带 `fixed_draft` 能力的离线实验引擎，给 `gtn_ai.p3.arena` 传 `--pairs N --fixed-drafts lineups.jsonl --by-seed`。每行是按座位顺序排列的两项数组，文件共 N 行。每项只需以下字段。
