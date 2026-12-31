@@ -88,12 +88,14 @@ def fill(row, labels, output):
     if row["legal_actions"][0]["kind"] != "draft_pick":
         return
     progress, actions = terms(row)
+    buf = memoryview(output)
     for slot, items in enumerate(actions):
-        output[slot, :2] = (1, progress)
+        buf[slot, 0] = 1.
+        buf[slot, 1] = progress
         for key, value in items:
             i = labels.get(key)
             if i is not None:
-                output[slot, i + 2] += value
+                buf[slot, i + 2] += value
 
 
 def inputs(row, labels):

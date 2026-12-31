@@ -80,6 +80,13 @@ def opponent_view(obs):
     return "full" if "draft_picks" in enemy or "hand" in enemy else "public"
 
 
+@lru_cache(4096)
+def _held(side, zone, name, kind, cost_e, cost_m):
+    prefix = zone if side == "self" else "opp." + zone
+    return (token(side + "." + zone, name), token(prefix, kind),
+            token(prefix + ".cost_e", cost_e), token(prefix + ".cost_m", cost_m))
+
+
 def state_features(obs):
     seat, me = obs["seat"], obs["self"]
     yield token("phase", obs["phase"]), 1
@@ -100,8 +107,9 @@ def state_features(obs):
         for card in opponent.get("draft_options", ()):
             yield token("opp.draft_offer", card["def_id"]), 1
         for zone in ("deck", "discard", "exile"):
+            prefix = "opponent." + zone
             for index, card in enumerate(opponent.get(zone + "_ordered", ())):
-                yield token("opponent." + zone, card["def_id"]), 1
+                yield token(prefix, card["def_id"]), 1
                 if zone == "deck":
                     # Rust draws index zero first. Retain order beyond the next draw too.
                     yield token("opp.draw", card["def_id"]), 1 / (1 + index)
@@ -123,15 +131,20 @@ def state_features(obs):
         if player.get("max_health") and player.get("health") is not None:
             yield token(side, "hp_ratio"), player["health"] / player["max_health"]
         for zone in ("hand", "revealed_hand", "equipment", "deck", "draft_picks", "discard", "exile"):
-            for item in player.get(zone, ()):
-                card = item.get("card", item)
-                count = item.get("count", 1)
-                yield token(f"{side}.{zone}", card.get("def_id")), count
-                if zone in ("hand", "draft_picks"):
-                    prefix = zone if side == "self" else f"opp.{zone}"
-                    yield token(prefix, card.get("card_type")), count
-                    for resource in ("cost_e", "cost_m"):
-                        yield token(f"{prefix}.{resource}", card.get(resource)), count
+            entries = player.get(zone)
+            if not entries:
+                continue
+            if zone in ("hand", "draft_picks"):
+                for item in entries:
+                    card = item.get("card", item)
+                    count = item.get("count", 1)
+                    for key in _held(side, zone, card.get("def_id"), card.get("card_type"),
+                                     card.get("cost_e"), card.get("cost_m")):
+                        yield key, count
+                continue
+            prefix = side + "." + zone
+            for item in entries:
+                yield token(prefix, item.get("card", item).get("def_id")), item.get("count", 1)
                 if zone == "equipment":
                     yield token(side + ".effect_self", item.get("effect_target") == seat), 1
                     yield from numbers(side + ".gear", {k: item.get(k) for k in ("uses_this_turn", "armor")})
@@ -152,7 +165,8 @@ def menu_features(row, groups=None):
     obs, actions = row["observation"], row["legal_actions"]
     yield state_features(obs)
     memo = {} if (len(actions) > 3 and actions[0]["kind"] in
-                  ("mulligan_submit", "submit_event_sub_choice", "select_choice")) else None
+                  ("mulligan_submit", "submit_event_sub_choice", "select_choice",
+                   "play_card", "respond", "use_trigger")) else None
     unique = {} if groups is not None and obs["round"] else None
     for action in actions:
         features = action_features(obs, action, memo)

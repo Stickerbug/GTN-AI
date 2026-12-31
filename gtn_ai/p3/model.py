@@ -16,12 +16,19 @@ def encode(rows, *, group_actions=False):
     ids, weights, offsets, menus = array("i"), array("f"), [0], [0]
 
     groups = []
+    key_buffer, weight_buffer = [], []
+
+    def flush():
+        ids.fromlist(key_buffer)
+        weights.fromlist(weight_buffer)
+        key_buffer.clear()
+        weight_buffer.clear()
 
     def bag(features):
         for key, weight in features:
-            ids.append(key)
-            weights.append(weight)
-        offsets.append(len(ids))
+            key_buffer.append(key)
+            weight_buffer.append(weight)
+        offsets.append(len(ids) + len(key_buffer))
 
     for row in rows:
         keys = [] if group_actions else None
@@ -30,6 +37,11 @@ def encode(rows, *, group_actions=False):
         for features in menu_features(row, keys):
             bag(features)
         menus.append(len(offsets) - 1)
+        # Buffer only a few menus. A training stream can be far larger
+        # than an inference batch and must not keep every Python object.
+        if len(key_buffer) >= 65536:
+            flush()
+    flush()
     data = {
         "ids": torch.frombuffer(ids, dtype=torch.int32),
         "weights": torch.frombuffer(weights, dtype=torch.float32),
@@ -42,8 +54,8 @@ def encode(rows, *, group_actions=False):
 
 
 def _ranges(offsets, index):
-    starts = offsets[index]
-    lengths = offsets[index + 1] - starts
+    starts = offsets.index_select(0, index)
+    lengths = offsets.index_select(0, index + 1) - starts
     new = torch.nn.functional.pad(lengths.cumsum(0), (1, 0))
     flat = torch.arange(new[-1]) + torch.repeat_interleave(starts - new[:-1], lengths)
     return new, flat
@@ -56,7 +68,7 @@ def batch(data, device, index=None):
     if index is not None:
         menus, bags = _ranges(menus, index)
         offsets, flat = _ranges(offsets, bags)
-        ids, weights = ids[flat], weights[flat]
+        ids, weights = ids.index_select(0, flat), weights.index_select(0, flat)
     sizes = menus.diff() - 1
     slots = torch.arange(sizes.max())
     valid = slots < sizes[:, None]
