@@ -381,6 +381,23 @@ python -m gtn_ai.p3.timing runs/turns.jsonl.gz --positions runs/turns.positions.
 
 用生成原局的战斗权重作为 `--init`。如果主动排序更新，要从更新后的权重重新采样和拟合。评估时分别报告对不同对手的换座得分，另做只改一次和整局持续改选的对照。有些动作单次影响很小，重复多次却会改变整局节奏。
 
+### 下一张先出哪张
+
+先由原策略决定是否继续。若选择了主动出牌或发动装备，再比较至多两张其他牌。每张牌只考虑原策略最看好的目标和副本，手牌与已装备的同名牌分开。相近的候选中有未知标签时保留原选择。结束回合与反制不参与改选。
+
+```bash
+P='runs/draft.pt|runs/timed.pt'
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast sequence --sites 5 \
+  --uniform-sites --policy-a "$P" --policy-b "$P" --record-positions \
+  --seed 1320001 --trials 2048 --output runs/order.jsonl.gz
+python -m gtn_ai.p3.sequence runs/order.jsonl.gz --positions runs/order.positions.gz \
+  --init runs/timed.pt --output runs/ordered.pt
+python -m gtn_ai.p3.export runs/ordered.pt --opening runs/draft.pt \
+  --verify runs/smoke.jsonl.gz --output runs/ordered.onnx
+```
+
+从原选分差 6 以内的候选中随机抽一个，只训练实际续打过的两条路线。使用同一局的其他时点时，共用原局结果并在同一折估计局面价值。省略 `--positions` 时只用终局。异机计算的折外估计可通过 `--estimates` 传入，按样本顺序提供每行一个 JSON 数组的 gzip，依次为种子、原选、改选、两条路线的终局得分和估计得分差。导出的单次推理直接包含改选，不在对战时续打。
+
 ### 验证两步配合
 
 给 `trials` 或 `iterate` 的战斗采样增加 `--followup-margin 4`，对原打法和新打法各自再试一次同回合的后续选择。两条路线都按同一分差上限选择不同的备选动作。如果没有合适的下一步就沿用原结果。对手始终由原策略控制。每个种子至多四条路线，已执行的共同前缀只需要计算一次。恢复后核对局面、可选动作和原始选择，任何一处不符就丢弃整批。

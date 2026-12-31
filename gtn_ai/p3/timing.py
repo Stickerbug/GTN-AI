@@ -70,7 +70,7 @@ def examples(paths, policy, *, positions=False):
     from .positions import snapshot
 
     ranker = policy.ranker
-    if ranker is None or ranker.timing is not None or policy.opponent_view != "full":
+    if ranker is None or ranker.timing is not None or ranker.sequence is not None or policy.opponent_view != "full":
         raise ValueError("start from a full-view tactical policy without a timing model")
 
     rows, states, moves, pairs, gaps, playing = [], [], [], [], [], []
@@ -140,11 +140,9 @@ def fit(policy, keys, matrix, target, ridge, threshold, *, sources=None):
     ids = [labels.setdefault(key, len(labels)) for key in keys]
     bias = torch.zeros(len(labels))
     bias[ids] = offsets * CARD_SCALE
-    prior = policy.ranker
-    identity = nn.functional.pad(prior.identity[:-1], (0, len(labels) - len(prior.labels)))
-    coefficients = torch.cat((prior.scale, identity, prior.cross.flatten()))
+    from .rank import extend_labels
     timing = dict(weights=torch.cat((left, right)).tolist(), bias=bias.tolist(), threshold=threshold)
-    return dict(policy.tactics, labels=list(labels), coefficients=coefficients, timing=timing)
+    return dict(extend_labels(policy, list(labels)), timing=timing)
 
 
 def main(argv=None):

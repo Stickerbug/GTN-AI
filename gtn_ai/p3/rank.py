@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from . import tactics
+from . import sequence, tactics
 from .features import FORMAT, SCORE_TOLERANCE, move_key
 from .positions import snapshot
 
@@ -47,6 +47,7 @@ class Ranker(nn.Module):
             from .timing import Timing
             self.timing = Timing(data["timing"], len(self.labels))
 
+        self.sequence = sequence.Sequence(data["sequence"], self.labels) if "sequence" in data else None
         self.responses = None
         response = data.get("response")
         if response is not None:
@@ -81,7 +82,9 @@ class Ranker(nn.Module):
     def _compare(self, logits, context, moves, kinds, groups, first, second, close):
         scores = self._order(logits, context, moves, kinds, groups, first, second, close)
         if self.timing is not None:
-            return self.timing(scores, moves, kinds, context, self)
+            scores = self.timing(scores, moves, kinds, context, self)
+        if self.sequence is not None:
+            scores = self.sequence(scores, moves, kinds, context, self)
         return scores
 
     def _order(self, logits, context, moves, kinds, groups, first, second, close):
@@ -157,6 +160,10 @@ class Ranker(nn.Module):
         if self.wide_margin:
             active = active | ((logits.amax(-1, keepdim=True) - logits <= self.wide_margin)
                                & (ids != ids.gather(1, first)) & (ids != ids.gather(1, second))).any(1, keepdim=True)
+        if self.sequence is not None:
+            sequence_menus = torch.tensor([sum(a["kind"] in sequence.ACTIVE for a in r["legal_actions"]) > 1
+                                           for r in rows])[:, None]
+            active = active | sequence_menus
         cases = active[:, 0].nonzero().flatten()
         if not len(cases):
             return logits
@@ -170,6 +177,9 @@ class Ranker(nn.Module):
             # Even when no runner-up was close, include ending and its best alternative.
             stop = stops[cases]
             needed |= (slots == stop) | ((first == stop) & (slots == second))
+        if self.sequence is not None:
+            near = z.amax(1, keepdim=True) - z <= sequence.MARGIN + 2 * SCORE_TOLERANCE
+            needed |= sequence_menus[cases] & near
         features, labels, contexts = [], [], []
         for i, flags in zip(cases.tolist(), needed.tolist(), strict=True):
             row = rows[i]
@@ -187,6 +197,21 @@ class Ranker(nn.Module):
         context = torch.tensor(contexts, dtype=logits.dtype).clamp_(-3, 3)
         logits[cases] = self._compare(z, context, moves, kinds, group, first, second, close)
         return logits
+
+
+def extend_labels(policy, labels):
+    """Add unseen tactical keys without giving them a prior advantage."""
+    prior = policy.ranker
+    n = len(prior.labels)
+    if labels[:n] != list(prior.labels):
+        raise ValueError("tactical key order changed")
+    extra = len(labels) - n
+    ids = nn.functional.pad(prior.identity[:-1], (0, extra))
+    spec = dict(policy.tactics, labels=labels, coefficients=torch.cat((prior.scale, ids, prior.cross.flatten())))
+    if extra and "timing" in spec:
+        timing = spec["timing"]
+        spec["timing"] = dict(timing, bias=timing["bias"] + [0.] * extra)
+    return spec
 
 
 def examples(paths, policy, positions, *, refine=False, budget=None):

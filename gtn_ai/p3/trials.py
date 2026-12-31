@@ -18,7 +18,7 @@ from .positions import lineup, snapshot
 
 STAGES = ("opening", "draft", "mulligan", "edit", "battle")
 MULTI_SITE = ("opening", "draft", "battle")
-CONTRASTS = {"response": "battle", "end_turn": "battle", "draft_reroll": "draft",
+CONTRASTS = {"sequence": "battle", "response": "battle", "end_turn": "battle", "draft_reroll": "draft",
              "reroll_opening_event": "opening"}
 DRAFT_TARGETS = ("all", "cards", "tested", "budget")
 
@@ -115,6 +115,12 @@ class Trial(Episode):
             if suggestion == index or move_key(row, suggestion) == move_key(row, index):
                 return None
             return suggestion
+        if self.contrast == "sequence":
+            from .sequence import alternatives
+            if self.rate < 1 and self.probe.random() >= self.rate:
+                return None
+            choices = alternatives(row, logits, index)
+            return self.probe.choice(choices) if choices else None
         if self.contrast:
             return self.contrast_action(row["legal_actions"], index, logits)
         # Choose positions without looking at any later menus or outcomes.
@@ -466,9 +472,9 @@ def main():
     cli.add_argument("--uniform-sites", action="store_true",
                      help="sample eligible decisions uniformly across the selected phase of each game")
     cli.add_argument("--close-margin", type=float, help="compare distinct top moves within this logit gap")
-    cli.add_argument("--contrast", choices=CONTRASTS, help="compare reacting, ending a turn or rerolling with its alternative")
+    cli.add_argument("--contrast", choices=CONTRASTS, help="compare active plays, reacting, ending or rerolling")
     cli.add_argument("--contrast-rate", type=float, default=1.,
-                     help="probability to test passing, ending or rerolling when the policy did not")
+                     help="probability to propose an alternative play or to test passing, ending or rerolling")
     cli.add_argument("--followup-margin", type=float, help="try an alternative next action on both battle lines")
     cli.add_argument("--record-positions", action="store_true",
                      help="save final deals or battle continuations as .positions.gz")
