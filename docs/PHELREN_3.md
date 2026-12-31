@@ -147,6 +147,10 @@ python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --candidate runs/draft
 
 在 `trials` 或 `iterate` 中设置 `--sites 3`，可在一局开局事件、组牌或战斗中抽取最多三个位置。离线引擎在原局保存局面，打完后分别回到各个位置尝试另一种选择。每条分支从原局出发，前一个位置的改选不会带到后一个位置。后续选择也不会重复成为原局的抽样点。默认一个位置，支持多个位置的引擎会声明上限，目前每局最多八个。
 
+研究中后期决策时，可在 `trials --stage battle` 加 `--uniform-sites`。它扫描整局，在符合条件的位置中均匀抽取最多 `--sites` 个，无需提高每局的存档上限。比如一局有 20 处符合条件，设为 5 时每处被选中的概率都是 1/4。使用 `--contrast-rate` 时，先按该概率筛选，再在留下的位置中抽样。靠后的选择可能覆盖先前保留的存档，记录顺序不代表出牌顺序。
+
+每条记录的 `eligible_sites` 是该原局符合条件的位置总数。估计每个候选位置的平均收益时，按该数除以本局实际抽取数加权。只比较每局的平均变化时，先在局内取平均。两种统计都需要把来自同一原局的分支放在一起。
+
 `--trials` 仍指不同开局种子数。`sampled_games` 是至少采到一个位置的原局数，`compared` 为实际比较的位置数。含两步分支时，完整局数等于原局数加上 `compared` 和 `followups`。同一局所有位置一起写入一行，共享一次原局成绩。它们不是独立战绩，验证时必须按种子分组，晋级只看独立换座复测。
 
 `iterate` 默认在估计收益时使用旧模型的局面特征。组牌可以试 `--no-context --ridge 96 --caution 0.4`，仅依据动作特征估计两项选择的收益差。部署时网络仍然读取完整局面。`--ridge` 越大，越抑制少量记录造成的极端估计。`--caution` 越大，改选需要的证据越强。单独调用 `improve` 时默认关闭 `--context`。
@@ -157,7 +161,7 @@ python -m gtn_ai.p3.iterate "${A[@]}" --init runs/seed.pt --candidate runs/draft
 P='runs/draft.pt|runs/battle.pt'
 python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast response --sites 4 \
   --policy-a "$P" --policy-b "$P" --seed 1100001 --trials 1536 --output runs/response.jsonl.gz
-python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast end_turn --contrast-rate .21 --sites 4 \
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage battle --contrast end_turn --contrast-rate .21 --sites 4 --uniform-sites \
   --policy-a "$P" --policy-b "$P" --seed 1102001 --trials 1024 --output runs/tempo.jsonl.gz
 python -m gtn_ai.p3.improve runs/{response,tempo}.jsonl.gz --init runs/battle.pt --cache runs/open \
   --preference-weight 3 --epochs 3 --lr .0006 --seed 1104001 --output runs/challenger.pt

@@ -57,7 +57,7 @@ class Trial(Episode):
     """A pair uses the same seed, same seats and same policies, unlike a match evaluation."""
 
     def __init__(self, seed, phase, emit, margin=None, followup=None, sites=1, contrast=None, rate=1.,
-                 positions=None, proposer=None, continuation=False, random_seats=()):
+                 positions=None, proposer=None, continuation=False, random_seats=(), uniform_sites=False):
         super().__init__(seed, seed % 2)
         self.phase, self.emit, self.margin = phase, emit, margin
         self.contrast, self.rate = contrast, rate
@@ -71,16 +71,22 @@ class Trial(Episode):
         self.random_states = {i: self.rng[i].getstate() for i in random_seats}
         self.saved_states = []
         self.probe = random.Random(f"intervention/{phase}/{seed}")
+        if uniform_sites and phase != "battle":
+            raise ValueError("uniform sites require a battle trial")
+        # Drawing a replacement must not change which later moves are proposed.
+        self.reservoir = random.Random(f"sites/{seed}") if uniform_sites else None
+        self.eligible = 0
         self.skip = self.draft_points = None
         self.visited = 0
         self.samples, self.replays = [], []
         self.sites, self.followup = sites, followup
         self.point, self.arm = None, "control"
+        self.last_slot = None
         self.restoring = self.next_choice = False
 
     @property
     def sample(self):
-        return self.samples[-1 if self.point is None else self.point]
+        return self.samples[self.last_slot if self.point is None else self.point]
 
     def contrast_action(self, actions, index, logits):
         # Pair actual use with passing in the same response window, or an
@@ -121,7 +127,7 @@ class Trial(Episode):
             self.visited += 1
             if not self.draft_points or self.visited <= self.draft_points[-1]:
                 return None
-        elif self.phase == "battle":
+        elif self.phase == "battle" and self.reservoir is None:
             if self.skip is None:
                 mean = 5 if self.margin is not None else 9
                 self.skip = int(self.probe.expovariate(1 / mean))
@@ -160,41 +166,54 @@ class Trial(Episode):
                 row, seed=self.seed, stage=self.phase, policy=policy, original=index, other=alt)
         return index
 
+    def checkpoint_slot(self):
+        self.eligible += 1
+        if len(self.samples) < self.sites:
+            return len(self.samples)
+        # Algorithm R. Replace both the Rust checkpoint and its position index.
+        slot = self.reservoir.randrange(self.eligible)
+        return slot if slot < self.sites else None
+
     def record(self, row, policy, index, logp, value, keep, logits=None):
-        save = False
+        slot = None
         if self.restoring:
             self.verify(self.sample, row, policy, index)
             self.restoring = False
             self.next_choice = self.followup is not None
             index = self.sample["original" if self.arm in ("control", "rival_control") else "other"]
         elif self.side(row) == 0:
-            if self.next_choice:
+            following = self.next_choice
+            if following:
                 self.next_choice = False
                 index = self.follow(row, policy, index, logits)
-            elif self.point is None and len(self.samples) < self.sites and stage(row) == self.phase:
+            # In the reservoir, consecutive decisions may each be a root.
+            scan = self.reservoir is not None or (not following and len(self.samples) < self.sites)
+            if self.point is None and scan and stage(row) == self.phase:
                 alt = self.alternative(row, index, logits)
                 if alt is not None:
                     if opponent_view(row["observation"]) != "full":
                         raise ValueError("trial seat does not have the requested opponent view")
-                    self.samples.append(dict(row, seed=self.seed, stage=self.phase, policy=policy,
-                                             original=index, other=alt))
-                    self.next_choice = self.followup is not None
-                    save = True
+                    slot = self.checkpoint_slot()
+                    if slot is not None:
+                        sample = dict(row, seed=self.seed, stage=self.phase, policy=policy, original=index, other=alt)
+                        self.samples[slot:slot + 1] = [sample]
+                        self.last_slot = slot
+                        self.next_choice = self.followup is not None
         if (self.positions is not None or self.deals is not None) and self.side(row) == 0:
             if self.phase == "draft" and stage(row) == "mulligan":
                 self.timeline.append(lineup(row["observation"]))
             elif self.phase == "battle" and not self.alternate and row["observation"]["round"]:
-                if save:
-                    self.starts.append(len(self.timeline))
+                if slot is not None:
+                    self.starts[slot:slot + 1] = [len(self.timeline)]
                 self.timeline.append(snapshot(row["observation"]))
         if self.random_states and self.point is None and not row["observation"]["round"]:
-            if save:
+            if slot is not None:
                 self.saved_states.append(self.random_states.copy())
             actor = self.side(row)
             if actor in self.random_states:
                 self.random_states[actor] = self.rng[actor].getstate()
         action = super().record(row, policy, index, logp, value, False)
-        return {"save": action, "point": len(self.samples) - 1} if save else action
+        return {"save": action, "point": slot} if slot is not None else action
 
     def finish_trace(self, score):
         if self.phase == "draft":
@@ -256,6 +275,9 @@ class Trial(Episode):
             self.alternate = self.arm.startswith("rival_")
             self.restoring = True
         else:
+            if self.reservoir is not None:
+                for row in self.samples:
+                    row["eligible_sites"] = self.eligible
             self.emit(self.samples)
         return score
 
@@ -321,7 +343,7 @@ def collect(args):
                     raise ValueError("inconsistent trial shards")
                 for k in ("sampled_games", "compared", "changed_result", "followups",
                           "changed_followup", "games", "decisions", "original_only", "rival_only",
-                          "same_direction", "opposite"):
+                          "same_direction", "opposite", "eligible_sites"):
                     if k in report:
                         counts[k] += report[k]
                 with part.output.open("rb") as source:
@@ -366,11 +388,14 @@ def _collect(args):
     if recorded and (args.stage not in ("battle", "draft") or followup is not None):
         raise ValueError("position targets require draft or battle trials without follow-ups")
     sites = getattr(args, "sites", 1)
+    uniform = getattr(args, "uniform_sites", False)
     if sites < 1 or (sites > 1 and args.stage not in MULTI_SITE):
         raise ValueError("multiple checkpoints require opening, draft or battle trials")
 
     def emit(rows):
         counts["sampled_games"] += 1
+        if uniform:
+            counts["eligible_sites"] += rows[0]["eligible_sites"]
         for row in rows:
             counts["compared"] += 1
             counts["changed_result"] += int(row["treatment"] != row["control"])
@@ -401,7 +426,7 @@ def _collect(args):
                             if args.stage in ("opening", "draft")
                             and (name == "random-draft" or name.startswith("v24-random:"))]
             jobs = (Trial(seed, args.stage, emit, margin, followup, sites, contrast, rate, positions,
-                          proposer, bool(continuation), random_seats)
+                          proposer, bool(continuation), random_seats, uniform_sites=uniform)
                     for seed in range(args.seed, args.seed + args.trials))
             report = run(cfg, jobs=jobs, continuation=continuation)
         if continuation:
@@ -419,6 +444,8 @@ def _collect(args):
         counts["align_draft"] = True
     if proposer is not None:
         counts["proposer"] = proposer.digest
+    if uniform:
+        counts["uniform_sites"] = True
     return dict(counts, contrast=contrast, contrast_rate=rate, games=report["games"], decisions=report["decisions"],
                 stage=args.stage, seed=args.seed, sites=sites, close_margin=margin, followup_margin=followup,
                 next_seed=args.seed + args.trials, policies=report["policies"],
@@ -436,6 +463,8 @@ def main():
     cli.add_argument("--processes", type=int, default=1, help="independent CPU collectors, 1 to 64")
     cli.add_argument("--stage", choices=STAGES, required=True)
     cli.add_argument("--sites", type=int, default=1, help="maximum interventions sharing an original game")
+    cli.add_argument("--uniform-sites", action="store_true",
+                     help="sample eligible battle decisions uniformly over each complete original game")
     cli.add_argument("--close-margin", type=float, help="compare distinct top moves within this logit gap")
     cli.add_argument("--contrast", choices=CONTRASTS, help="compare reacting, ending a turn or rerolling with its alternative")
     cli.add_argument("--contrast-rate", type=float, default=1.,
