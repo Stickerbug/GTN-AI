@@ -155,7 +155,9 @@ def main(argv=None):
     source.add_argument("--positions", type=Path, nargs="+")
     source.add_argument("--estimates", type=Path, nargs="+", help="aligned held-out forecasts in trial order")
     p.add_argument("--prior-weight", type=float, help="center ridge on this fraction of the existing draft comparison")
-    p.add_argument("--coarse-update", action="store_true", help="fit only whole units of change around the prior")
+    update = p.add_mutually_exclusive_group()
+    update.add_argument("--card-update", action="store_true", help="only refit card identities and copy counts")
+    update.add_argument("--coarse-update", action="store_true", help="fit only whole units of change around the prior")
     p.add_argument("--source-weights", type=float, nargs="+", help="per-comparison multipliers in file order")
     p.add_argument("--init", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
@@ -177,6 +179,8 @@ def main(argv=None):
     if (policy.draft is None) != (a.prior_weight is None) or (
             a.prior_weight is not None and not 0 <= a.prior_weight <= 1):
         p.error("use --prior-weight in [0,1] only when updating an existing draft comparison")
+    if a.card_update and a.prior_weight != 1:
+        p.error("--card-update keeps the other coefficients fixed and needs --prior-weight 1")
     if a.coarse_update and not a.prior_weight:
         p.error("--coarse-update needs a positive prior weight")
     sources = zip(a.trials, traces, strict=True)
@@ -192,6 +196,13 @@ def main(argv=None):
         # from changes of at least one unit, ignoring small context differences.
         np.trunc(matrix.data, out=matrix.data)
         matrix.eliminate_zeros()
+    if a.card_update:
+        # Score the full prior above, then fit just the card values and
+        # copy effects. Infrequent card pairs keep their previous weights.
+        terms = {"id", "mine", "dupe", "more", "theirs"}
+        active = np.array([False] * 3 + [key[0] in terms for key in keys])
+        matrix.data[~active[matrix.indices]] = 0
+        matrix.eliminate_zeros()
     coef = fit(matrix, target, np.repeat(multipliers, sizes), a.ridge)
     spec.update(labels=keys, threshold=a.threshold, coefficients=(prior + coef).float())
     DraftRanker(spec)
@@ -199,6 +210,8 @@ def main(argv=None):
                    ridge=a.ridge, threshold=a.threshold, coefficients=len(coef), position_weight=a.position_weight)
     if a.prior_weight is not None:
         summary.update(prior_weight=a.prior_weight, coarse_update=a.coarse_update)
+    if a.card_update:
+        summary["card_update"] = True
     weights = policy.net.state_dict()
     a.output.parent.mkdir(parents=True, exist_ok=True)
     save_epoch(a.output, dict(weights=weights, digest=digest_of(weights, draft=spec), parent=policy.digest,
