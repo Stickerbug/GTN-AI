@@ -62,6 +62,13 @@ class OnnxPolicy:
             if not self.split or self.opponent_view != "full" or len(keys) != len(self.draft_labels):
                 raise ValueError("invalid draft comparison metadata")
 
+        self.exchange_labels = None
+        if "exchange_labels" in meta:
+            keys = json.loads(meta["exchange_labels"])
+            self.exchange_labels = {key: i for i, key in enumerate(keys)}
+            if self.draft_labels is None or len(keys) != len(self.exchange_labels):
+                raise ValueError("invalid opening-hand metadata")
+
         self.responses = None
         if "response_labels" in meta:
             from .guard import Responses
@@ -78,6 +85,10 @@ class OnnxPolicy:
         if self.draft_labels is not None:
             from .composition import inputs as draft_inputs
             feed["draft_terms"] = draft_inputs(row, self.draft_labels)
+        if self.exchange_labels is not None:
+            from .mulligan import inputs as exchange_inputs
+            feed["mulligan"] = np.asarray(row["legal_actions"][0]["kind"] == "mulligan_submit")
+            feed.update(exchange_inputs(row, self.exchange_labels))
         if self.split:
             feed["pregame"] = np.asarray(row["observation"]["round"] == 0)
         logits, value = self.session.run(["logits", "value"], feed)

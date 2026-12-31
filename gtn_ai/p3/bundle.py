@@ -66,7 +66,7 @@ def main():
     if paired:
         files.update(paired_files(args, info))
         for name in ("arena", "trials", "improve", "positions", "value", "decks", "tactics", "rank", "guard", "timing",
-                     "composition", "draft_rank", "sequence"):
+                     "composition", "draft_rank", "sequence", "exchange", "mulligan", "comparison"):
             files[f"p3/{name}.py"] = Path(__file__).with_name(f"{name}.py")
     if not all(path.is_file() for path in files.values()):
         parser.error("missing files")

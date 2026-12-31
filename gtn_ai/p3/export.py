@@ -16,6 +16,18 @@ from .runtime import OnnxPolicy, inputs
 from .train import episodes
 
 
+class _SumRows(torch.autograd.Function):
+    """A single destination index per feature vector, including repeated tokens."""
+
+    @staticmethod
+    def forward(ctx, base, indices, vectors):
+        return base.index_add(0, indices[:, 0], vectors)
+
+    @staticmethod
+    def symbolic(graph, base, indices, vectors):
+        return graph.op("ScatterND", base, indices, vectors, reduction_s="add")
+
+
 class SingleSeat(torch.nn.Module):
     def __init__(self, policy):
         super().__init__()
@@ -24,8 +36,8 @@ class SingleSeat(torch.nn.Module):
     def forward(self, ids, weights, indices, actions, *extra):
         # Dynamic, weighted segmented sum; no padded [menu, max_features, d] tensor.
         x = self.net.emb.weight[ids] * weights[:, None]
-        features = x.new_zeros((actions.shape[0] + 1, x.shape[1])).scatter_add(
-            0, indices[:, None].expand_as(x), x)
+        sums = x.new_zeros((actions.shape[0] + 1, x.shape[1]))
+        features = _SumRows.apply(sums, indices[:, None], x)
         logits, value = self.net.score_features(
             features, actions.new_zeros(1), actions[None, :], torch.ones_like(actions[None, :], dtype=torch.bool))
         if self.composer is not None:
@@ -44,27 +56,42 @@ def trace(policy, example):
             for name in [*args, "logits"] if name != "context"}
     if "draft_terms" in args:
         axes["draft_terms"] = {0: "draft_slots"}
+    return graph_for(SingleSeat(policy), args, ["logits", "value"], axes)
+
+
+def graph_for(module, args, outputs, axes):
     buffer = io.BytesIO()
-    torch.onnx.export(SingleSeat(policy).eval(), tuple(torch.from_numpy(x) for x in args.values()),
-                      buffer, input_names=list(args), output_names=["logits", "value"],
+    torch.onnx.export(module.eval(), tuple(torch.from_numpy(x) for x in args.values()),
+                      buffer, input_names=list(args), output_names=outputs,
                       opset_version=18, dynamo=False, dynamic_axes=axes)
     return onnx.load_model_from_string(buffer.getvalue())
 
 
-def route_opening(model, setup):
+def route_opening(model, setup, exchange=None):
     # Only the selected network runs. The other branch accepts empty captures.
     def branch(graph, prefix):
         body = onnx.compose.add_prefix_graph(graph, prefix, rename_inputs=False)
         del body.input[:]
         return body
 
-    gate = onnx.helper.make_node("If", ["pregame"], ["logits", "value"],
-                                 then_branch=branch(setup.graph, "setup_"),
-                                 else_branch=branch(model.graph, "battle_"))
-    phase = onnx.helper.make_tensor_value_info("pregame", onnx.TensorProto.BOOL, [])
     fields = {t.name: t for t in [*model.graph.input, *setup.graph.input]}
-    model.graph.CopyFrom(onnx.helper.make_graph([gate], "phelren", [*fields.values(), phase],
-                                               model.graph.output))
+
+    def flag(name):
+        fields[name] = onnx.helper.make_tensor_value_info(name, onnx.TensorProto.BOOL, [])
+        return [name]
+
+    steps = [onnx.helper.make_node("If", flag("pregame"), ["prior" if exchange else "logits", "value"],
+                                  then_branch=branch(setup.graph, "setup_"),
+                                  else_branch=branch(model.graph, "battle_"))]
+    if exchange:
+        # Evaluate the opening hand once per game, never during ordinary draft picks.
+        fields.update({t.name: t for t in exchange.graph.input if t.name != "prior"})
+        skip = onnx.helper.make_graph([onnx.helper.make_node("Identity", ["prior"], ["unchanged"])],
+                                      "keep", [], [onnx.helper.make_tensor_value_info(
+                                          "unchanged", onnx.TensorProto.FLOAT, ["options"])])
+        steps.append(onnx.helper.make_node("If", flag("mulligan"), ["logits"],
+                                           then_branch=branch(exchange.graph, "swap_"), else_branch=skip))
+    model.graph.CopyFrom(onnx.helper.make_graph(steps, "phelren", list(fields.values()), model.graph.output))
 
 
 def export(policy, rows, output, opening=None):
@@ -91,12 +118,24 @@ def export(policy, rows, output, opening=None):
         if not 0 < len(ids) < len(rows):
             raise ValueError("verification needs both opening and battle decisions")
         sample = rows[ids[0]]
+        exchange = None
         if opening.composer is not None:
             sample = next((r for r in rows if r["legal_actions"][0]["kind"] == "draft_pick"), None)
             if sample is None:
                 raise ValueError("draft comparison verification needs a draft pick")
             meta["draft_labels"] = json.dumps(list(opening.composer.labels), separators=(",", ":"))
-        route_opening(model, trace(opening, sample))
+            if opening.composer.exchange is not None:
+                from .mulligan import inputs as exchange_inputs
+                hand = next((r for r in rows if r["legal_actions"][0]["kind"] == "mulligan_submit"), None)
+                if hand is None:
+                    raise ValueError("opening-hand verification needs a mulligan")
+                swap = opening.composer.exchange
+                meta["exchange_labels"] = json.dumps(list(swap.labels), separators=(",", ":"))
+                args = {"prior": np.zeros(len(hand["legal_actions"]), np.float32), **exchange_inputs(hand, swap.labels)}
+                exchange = graph_for(swap, args, ["revised"], {
+                    "prior": {0: "options"}, "offers": {0: "options", 1: "slots"},
+                    "cards": {0: "hand_and_draw"}, "revised": {0: "options"}})
+        route_opening(model, trace(opening, sample), exchange)
         meta.update(opening_digest=opening.digest, battle_digest=policy.digest, digest=predictor.digest)
     onnx.helper.set_model_props(model, meta)
     onnx.checker.check_model(model)

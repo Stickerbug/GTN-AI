@@ -232,6 +232,25 @@ python -m gtn_ai.p3.export runs/battle.pt --opening runs/reviewed.pt \
 
 用独立种子换座验证改动。只试过原选择和次选项的数据无法说明改选第三项的收益。不要将这种单步结果当成整局提升。
 
+### 根据起手牌决定换哪些牌
+
+先由开局策略选一组换牌，再从引擎的合法组合中抽取仅一张牌不同的方案。每次从换牌前的同一个局面重新开始，双方各自操作到终局。其他起手牌、对方威胁、资源和本方无序牌堆的平均补牌价值用于判断替换收益。新抽到的牌和自己的牌堆顺序都不会传给策略。
+
+```bash
+P='runs/draft.pt|runs/timed.pt'
+python -m gtn_ai.p3.trials "${ENGINE[@]}" --stage mulligan --contrast exchange --sites 4 \
+  --policy-a "$P" --policy-b "$P" --record-positions --seed 1280001 --trials 2048 \
+  --output runs/swaps.jsonl.gz
+python -m gtn_ai.p3.exchange runs/swaps.jsonl.gz --positions runs/swaps.positions.gz \
+  --init runs/draft.pt --output runs/opening.pt
+python -m gtn_ai.p3.export runs/timed.pt --opening runs/opening.pt \
+  --verify runs/smoke.jsonl.gz --output runs/swaps.onnx
+```
+
+`--init` 使用本批采样时带有组牌比较器的开局权重。换牌只有一个决策点，`--sites` 指在该点抽几个不同的单张改动。原本有 6 张可试而只抽 4 张时，每条记录权重为 6/4。训练可只用终局，也可用后续局面的折外估计，参数与出牌顺序训练相同。
+
+推理时一次计算各张牌的收益。把超过门槛的保留或换出决定合并，再核对完整方案是否在引擎给出的列表里。若不合法就沿用原选择。组合间会相互影响，评估时应另跑整组对照，并比较换牌数量相同但随机选牌的方案。导出后的开局和战斗共用一次调用，换牌比较只在该菜单运行。
+
 ### 分阶段模型
 
 已将组牌与战斗分开时，采样、筛选和复测都要使用实际搭配。第 0 回合包含开局事件、组牌、事件子选择和换牌。之后由战斗模型接管。下例固定战斗策略，只练组牌。训练战斗时交换两个文件的位置，改用 `--fixed-opening` 和 `--stages battle`。

@@ -39,9 +39,9 @@ def card(c):
             c.get("base_heal", 0), c.get("base_burn", 0), c.get("base_poison", 0), c.get("base_armor", 0)]
 
 
-def snapshot(obs):
-    if opponent_view(obs) != "full" or not obs["round"]:
-        raise ValueError("expected a full-view battle observation")
+def snapshot(obs, *, mulligan=False):
+    if opponent_view(obs) != "full" or (obs["round"] == 0) != mulligan:
+        raise ValueError("incorrect phase or view for position")
     actor = obs["seat"]
 
     def player(side):

@@ -27,6 +27,10 @@ class DraftRanker(nn.Module):
                 or not 0 < self.threshold < 1):
             raise ValueError("invalid draft comparison")
         self.register_buffer("weight", weights)
+        self.exchange = None
+        if "exchange" in spec:
+            from .exchange import Exchange
+            self.exchange = Exchange(spec["exchange"])
 
     def forward(self, logits, data):
         active = data[..., 0] > 0
@@ -43,6 +47,8 @@ class DraftRanker(nn.Module):
         return torch.where(change & selected & active, top + 1., logits)
 
     def revise(self, rows, logits):
+        if self.exchange is not None:
+            logits = self.exchange.revise(rows, logits)
         chosen = [i for i, r in enumerate(rows) if r["legal_actions"][0]["kind"] == "draft_pick"]
         if not chosen:
             return logits
